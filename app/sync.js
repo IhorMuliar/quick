@@ -212,7 +212,11 @@ export class Sync {
     if (sync.lookupPending) return;                      // setup has not looked the id up yet (see #lookup)
     const text = cur.text;
     if (!force && !sync.dirty && text === sync.syncedText) return;
-    if (blank(text) && !sync.lastServerKey) return;     // a backup never starts blank
+    // A backup never starts blank, and a blank note that never took the copy
+    // is not sent over it. But clearing a copy this phone has synced (a head,
+    // or a text restored from a pin or a fallback, which leaves no
+    // lastServerKey) is her change: uploaded, the old text pinned first.
+    if (blank(text) && !sync.lastServerKey && (blank(sync.syncedText) || !sync.dirty)) return;
     if (text === this.refused) return;
     const savedAt = Math.max(this.clock.now(), (sync.syncedAt ?? 0) + 1);
     try {

@@ -1134,3 +1134,45 @@ test("a pin of the synced text is sealed with that text's own savedAt, never one
     assert.deepEqual([found.text, found.isHead], ["новее с другого телефона", true], sharedAt);
   }
 });
+
+test("after a pins-only restore, clearing the note is uploaded (pin first, no parent) and a fresh restore stays blank", async () => {
+  const pwd = "a pin she later clears!!!";
+  const clock = new Clock(), w = mockWorker(clock);
+  const k = await testKeys(pwd);
+  const text = "закреплённый текст, который она потом сотрёт";
+  await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text, savedAt: clock.now(), keep: true });
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  await connect({ password: pwd, store, baseUrl: BASE, fetch: w.fetch, device: "d", iterations: 1000 });
+  const p = await phone(w, clock, { idb, password: pwd, sync: await store.getMeta("sync") });
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, text);
+  const before = w.puts().length;
+  clock.t += MIN;
+  await typeAndSave(p, "");
+  await clock.advance(DEBOUNCE);
+  const puts = w.puts().slice(before);
+  assert.equal(puts.length, 2, "the pin, then the clear");
+  assert.equal(puts[0].headers["quick-keep"], "1");
+  assert.equal(await decryptPut(p.keys, puts[0]), text);
+  assert.equal(await decryptPut(p.keys, puts[1]), "");
+  assert.equal(puts[1].headers["quick-parent"], undefined, "no head: no parent");
+  assert.equal((await p.store.getMeta("sync")).dirty, false);
+  const found = await findBackup({ keys: k, baseUrl: BASE, fetch: w.fetch });
+  assert.deepEqual([found.text, found.isHead], ["", true]);
+  const fresh = await loadedStore(freshIdb(), clock);
+  await connect({ password: pwd, store: fresh.store, baseUrl: BASE, fetch: w.fetch, device: "e", iterations: 1000 });
+  assert.equal((await fresh.store.current())?.text ?? "", "", "the cleared text does not come back");
+});
+
+test("a blank note that never took a pins-only copy is not uploaded over it", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const k = await testKeys(PW);
+  await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text: "текст в копии", savedAt: clock.now(), keep: true });
+  const p = await phone(w, clock, { text: "x" });
+  await p.store.save("");
+  await p.store.setMeta("sync", { lastServerKey: null, syncedText: "текст в копии", syncedAt: clock.now(), dirty: false });
+  const before = w.puts().length;
+  await p.sync.check();
+  await p.sync.flush();
+  assert.equal(w.puts().length, before);
+});
