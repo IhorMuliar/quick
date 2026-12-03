@@ -145,3 +145,6 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 - **A copy that cannot be read blocks the backup** after a setup whose lookup was deferred: nothing is uploaded over it until it can be read (or she starts over with a new password). The phone keeps everything.
 - **Old `recovery` copies go** once the kind is over 4 million characters; the newest 3 always stay.
 - **Ordering trusts each device's clock** (`savedAt`): a device whose clock is behind causes a conflict, never a loss.
+- **A pin can look newer than the text it holds:** it is sealed with `syncedAt`, the newest date this phone has synced, which may be another text's, so a restore can pick it over a newer head. The newer text stays on the server and in history.
+- **Clearing the note after restoring a copy that has only pins is not uploaded:** the backup keeps the old text, so a later fresh restore brings the cleared text back.
+- **An undated pin, then a dated blank head, can blank the screen:** after restoring from a pin with no sealed `savedAt`, a blank head that another device publishes later is taken over. The text stays in local history.
