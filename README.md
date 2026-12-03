@@ -40,14 +40,18 @@ kind, aborted copies, pruning by count and size, strict durability, wipe guard,
 read-only until load, failed open, lock; the atomic setup/restore commit; the
 crypto test vector (checked against an independent `node:crypto` derivation),
 tamper/AAD/wrong password, padding, Russian round-trip, password strength
-(random iOS-style passwords pass; common words, repeats, runs and keyboard
-rows are refused); leaving for history blocked by a failed save;
+(seeded random iOS-style passwords pass; common words, repeats, runs and
+keyboard rows are refused, also in iOS's format); leaving for history blocked
+by a failed save, also of typing that arrived meanwhile;
 debounce, 20 s cadence, hide flush, offline back-off, every launch branch
-including rollback and a replayed old head, fail-closed wipe recovery, no
+including rollback and a replayed old head, fail-closed wipe recovery (unknown
+`syncedAt` stays unknown, `recovery` copies deduplicated and bounded), no
 blank upload after a partial wipe, setup over an existing copy, no PUT before
-a setup lookup completed, restore by greatest sealed `savedAt` (also without a
-head, and never trusting a `Quick-Fallback` key), 404 never creates, the pin
-contract, queued conflicts never dropped, 413/400 stop retrying, key loss; that every request
+a setup lookup completed or after one that found only unreadable versions,
+restore by greatest sealed `savedAt` (also without a head, never trusting a
+`Quick-Fallback` or pin key as parent), pins sealed with their own text's
+`savedAt`, 404 never creates, the pin contract, queued conflicts never
+dropped and retried soon, 413/400 stop retrying, key loss; that every request
 carries only padded ciphertext; and static checks of the CSP, placeholder URL,
 cache version, service worker and icons.
 
