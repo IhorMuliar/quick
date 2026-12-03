@@ -1,5 +1,9 @@
 # Publishes app/ to GitHub Pages as-is (no build), without tests or dev files,
 # so the served files match `git show <commit>:app/<file>` byte for byte.
+# Served at https://quick.oakline.me/ (app/CNAME; set the same custom domain in
+# Settings → Pages). `npm test` runs first and stops the deploy if the backup
+# URL is a placeholder, the CSP disagrees with it, or sw.js's CACHE does not
+# match the shipped files.
 name: Pages
 on:
   push:
@@ -17,7 +21,13 @@ jobs:
     environment: { name: github-pages, url: "${{ steps.deployment.outputs.page_url }}" }
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci && npm test
+        working-directory: app
       - run: rsync -a --exclude test --exclude node_modules --exclude 'package*.json' --exclude .gitignore app/ _site/
+      - name: No placeholder in what ships
+        run: "! grep -rIl REPLACE _site"
       - uses: actions/upload-pages-artifact@v3
         with: { path: _site }
       - id: deployment

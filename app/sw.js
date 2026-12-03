@@ -1,9 +1,11 @@
 // Lets the app open offline. Cache-first for the app's own files only.
-// Bump CACHE whenever any file below changes, so phones fetch the new set.
+// CACHE is a hash of every file below: `npm test` fails until it matches, and
+// prints the value to paste. A new name makes installed phones fetch the new
+// set (after the app is fully closed and reopened).
 // Requests to any other origin (the backup Worker) are never touched: no
 // respondWith, no caching; they go straight to the network.
 
-const CACHE = "quick-v1";
+const CACHE = "quick-cdcd2376d5bd";
 const FILES = [
   "./", "index.html", "app.css", "main.js", "store.js", "sync.js", "crypto.js", "config.js",
   "history.html", "history.js", "check.html", "check.js", "page.css",

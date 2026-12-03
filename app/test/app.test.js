@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import vm from "node:vm";
 import { BACKUP_URL } from "../config.js";
+import { placeholderProblem, cacheVersion, readApp } from "./deploy.js";
 
 const APP = new URL("../", import.meta.url);
 const read = (f) => readFileSync(new URL(f, APP), "utf8");
@@ -31,10 +32,21 @@ test("every page has a strict CSP first in <head> and no referrer", () => {
   }
 });
 
+test("placeholder detection: a placeholder backup URL can never ship", () => {
+  for (const bad of ["https://quick-backup.REPLACE.workers.dev", "https://quick-backup.example.workers.dev",
+    "http://quick-backup.svintok.workers.dev", "https://quick-backup.test", "https://localhost:8787",
+    "https://quick-backup.svintok.workers.dev/v1", "not a url", ""]) {
+    assert.ok(placeholderProblem(bad), bad);
+  }
+  assert.equal(placeholderProblem("https://quick-backup.svintok.workers.dev"), null);
+  assert.equal(placeholderProblem(BACKUP_URL), null, `config.js BACKUP_URL: ${placeholderProblem(BACKUP_URL)}`);
+  for (const f of SHIPPED) assert.ok(!/REPLACE/.test(read(f)), `placeholder in ${f}`);
+});
+
 test("connect-src allows exactly the BACKUP_URL origin from config.js", () => {
   const origin = new URL(BACKUP_URL).origin;
   for (const page of ["index.html", "history.html"]) {
-    assert.deepEqual(csp(read(page))["connect-src"].map((s) => new URL(s).origin), [origin], page);
+    assert.deepEqual(csp(read(page))["connect-src"], [origin], `${page}: connect-src must be exactly ${origin}`);
   }
   assert.deepEqual(csp(read("check.html"))["connect-src"], ["'none'"]);
 });
@@ -95,12 +107,12 @@ function loadWorker() {
   const listeners = {};
   const cached = new Map();
   const cache = {
-    addAll: async (reqs) => reqs.forEach((r) => cached.set(new URL(r.url, "https://ihormuliar.github.io/quick/").href, "body")),
+    addAll: async (reqs) => reqs.forEach((r) => cached.set(new URL(r.url, "https://quick.oakline.me/").href, "body")),
     match: async (req) => cached.get(typeof req === "string" ? req : req.url),
   };
   const self = {
-    location: new URL("https://ihormuliar.github.io/quick/sw.js"),
-    registration: { scope: "https://ihormuliar.github.io/quick/" },
+    location: new URL("https://quick.oakline.me/sw.js"),
+    registration: { scope: "https://quick.oakline.me/" },
     addEventListener: (type, fn) => { listeners[type] = fn; },
   };
   const network = [];
@@ -121,7 +133,7 @@ test("service worker never intercepts backup requests or non-GETs", () => {
   assert.equal(sw.fire(`${BACKUP_URL}/v1/n/${"0".repeat(32)}`), null);
   assert.equal(sw.fire(`${BACKUP_URL}/v1/n/${"0".repeat(32)}`, "PUT"), null);
   assert.equal(sw.fire("https://quick-backup.anything.workers.dev/v1/n/x/list"), null);
-  assert.equal(sw.fire("https://ihormuliar.github.io/quick/index.html", "POST"), null);
+  assert.equal(sw.fire("https://quick.oakline.me/index.html", "POST"), null);
   assert.equal(sw.fire("https://ihormuliar.github.io/other-project/"), null);
   // Another origin is never touched, whatever its path looks like.
   assert.equal(sw.fire("https://quick-backup.anything.workers.dev/quick/index.html"), null);
@@ -129,12 +141,12 @@ test("service worker never intercepts backup requests or non-GETs", () => {
 
 test("service worker serves the app's own files cache-first, from a versioned cache", async () => {
   const sw = loadWorker();
-  assert.match(read("sw.js"), /const CACHE = "quick-v\d+";/);
+  assert.match(read("sw.js"), /const CACHE = "quick-[0-9a-f]{12}";/);
   let installed;
   sw.listeners.install({ waitUntil: (p) => { installed = p; } });
   await installed;
-  assert.equal(await sw.fire("https://ihormuliar.github.io/quick/"), "body");
-  assert.equal(await sw.fire("https://ihormuliar.github.io/quick/main.js"), "body");
+  assert.equal(await sw.fire("https://quick.oakline.me/"), "body");
+  assert.equal(await sw.fire("https://quick.oakline.me/main.js"), "body");
   assert.deepEqual(sw.network, []);
 });
 
@@ -142,4 +154,38 @@ test("service worker caches every shipped file, and only files that exist", () =
   const files = JSON.parse(/const FILES = (\[[\s\S]*?\]);/.exec(read("sw.js"))[1].replace(/,\s*\]/, "]"));
   for (const f of files.filter((f) => f !== "./")) assert.ok(existsSync(new URL(f, APP)), f);
   for (const f of SHIPPED.filter((f) => f !== "sw.js" && f !== "package.json")) assert.ok(files.includes(f), `${f} not cached`);
+});
+
+// ---------- deploy: origin and cache version ----------
+
+const swFiles = () => JSON.parse(/const FILES = (\[[\s\S]*?\]);/.exec(read("sw.js"))[1].replace(/,\s*\]/, "]"))
+  .filter((f) => f !== "./");
+
+test("cache version: CACHE in sw.js is the hash of the shipped files", () => {
+  const expected = cacheVersion(swFiles(), readApp);
+  const actual = /const CACHE = "([^"]+)";/.exec(read("sw.js"))[1];
+  assert.equal(actual, expected, `a cached file changed: set const CACHE = "${expected}"; in sw.js`);
+});
+
+test("cache version: changing any cached file changes the cache name", () => {
+  const files = swFiles();
+  const base = cacheVersion(files, readApp);
+  for (const f of files) {
+    const edited = (g) => (g === f ? Buffer.concat([readApp(g), Buffer.from(" ")]) : readApp(g));
+    assert.notEqual(cacheVersion(files, edited), base, f);
+  }
+  assert.notEqual(cacheVersion([...files, "new.js"], (g) => (g === "new.js" ? Buffer.from("") : readApp(g))), base);
+});
+
+test("served from quick.oakline.me: CNAME for Pages, and the workflow tests before it deploys", () => {
+  assert.equal(read("CNAME"), "quick.oakline.me\n");
+  const wf = readFileSync(new URL("../.github/workflows/pages.yml", APP), "utf8");
+  assert.ok(wf.indexOf("npm test") > 0 && wf.indexOf("npm test") < wf.indexOf("upload-pages-artifact"), "npm test must run before upload");
+});
+
+test("no page builds a navigable link with her id: the evidence is shown inside history.html", () => {
+  for (const f of SHIPPED) assert.ok(!read(f).includes("/look"), `${f} mentions /look`);
+  assert.ok(!/BACKUP_URL|indexedDB|location\.hash/.test(read("check.js")), "check.js reads nothing and links nothing of hers");
+  assert.ok(!/id="look"/.test(read("check.html")) && !/id="look"/.test(read("history.html")));
+  assert.match(read("history.html"), /id="evidence-text"/);
 });
