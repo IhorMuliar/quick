@@ -4,7 +4,7 @@
 import { BACKUP_URL, TOP_ARROW } from "./config.js";
 import { Store, SaveQueue, acquireEditorLock, releaseEditorLock } from "./store.js";
 import { Sync, connect, behindDays, launchMode } from "./sync.js";
-import { passwordProblem } from "./crypto.js";
+import { passwordProblem, isAppleSuggested } from "./crypto.js";
 
 const $ = (id) => document.getElementById(id);
 const frame = $("frame"), sheet = $("sheet"), grow = $("grow"), text = $("text");
@@ -289,6 +289,9 @@ $("setup").addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.currentTarget, pw = form.password.value;
   const problem = passwordProblem(pw);
+  // In iOS's format but refused: typed in that shape, or (rarely) a suggestion
+  // that happens to contain a word or a run. Another suggestion will do.
+  if (problem && isAppleSuggested(pw)) return formError(form, `В пароле есть слово или ряд, которые подбирают первыми. Выберите в подсказке другой пароль, который предлагает iPhone.`);
   if (problem === "short") return formError(form, `Пароль слишком короткий: нужно не меньше 20 знаков. ${PICK}`);
   if (problem === "word") return formError(form, `В пароле есть слово, которое подбирают первым (например, «пароль», «qwerty», «1234»). ${PICK}`);
   if (problem === "pattern") return formError(form, `В пароле есть повтор или ряд подряд (например, «аааа», «abcd», «4321», «qwert»). ${PICK}`);

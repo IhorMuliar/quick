@@ -20,20 +20,23 @@ const hkdf = (info) => ({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0)
 // is public, so the password alone protects the backup (storage-design §2).
 // Returns "short", "word" (a common word or keyboard name is in it),
 // "pattern" (long repeats, runs like "abcd"/"4321", keyboard rows) or "weak".
-// iOS's suggested strong password (three groups of six letters and digits)
-// is accepted as it is: it is random, ~71 bits. Anything she types herself
-// needs 20+ characters, 10+ different ones, none of those patterns, and a
-// rough estimate of 70+ bits: each character counts log2(size of its
-// alphabet), except steps like "ab" or "21".
+// The common-word and pattern checks apply to every password, also to one
+// in iOS's format (three groups of six letters and digits), since she can
+// type that shape herself ("qwerty-qwerty-Qwert1"). iOS's own random
+// suggestion is ~71 bits and passes them (crypto.test.js generates them);
+// its random syllables may repeat letters, so for that shape only an
+// imitation like "aaaaaa-aaaaaa-Aaaaa1" counts as too few characters.
+// Any other password needs 20+ characters, 10+ different ones and a rough
+// estimate of 70+ bits: each character counts log2(size of its alphabet),
+// except steps like "ab" or "21".
 export function passwordProblem(password) {
   const chars = [...password];
   if (chars.length < MIN_PASSWORD) return "short";
-  // iOS's format: random syllables may repeat letters, so only a typed-in
-  // imitation like "aaaaaa-aaaaaa-Aaaaa1" is refused.
-  if (isAppleSuggested(password)) return new Set(chars).size < 6 || /(.)\1{3}/i.test(password) ? "weak" : null;
-  if (new Set(chars).size < MIN_DISTINCT) return "weak";
+  const apple = isAppleSuggested(password);
+  if (apple ? new Set(chars).size < 6 || /(.)\1{3}/i.test(password) : new Set(chars).size < MIN_DISTINCT) return "weak";
   if (hasCommonWord(password)) return "word";
   if (hasPattern(password)) return "pattern";
+  if (apple) return null;
   const pools = [[/[a-z]/, 26], [/[A-Z]/, 26], [/[0-9]/, 10], [/[ -~]/, 33]];
   let pool = 0;
   for (const [re, size] of pools) if (chars.some((c) => re.test(c))) pool += size;

@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pbkdf2Sync, hkdfSync, createCipheriv, createHash } from "node:crypto";
 import { deriveKeys, seal, open, pad, passwordProblem, isAppleSuggested, SALT, ITERATIONS, MIN_PASSWORD } from "../crypto.js";
-import { randomInt } from "node:crypto";
 import { testKeys } from "./helpers.js";
 
 const PW = "xumgo3-tekxeb-Mizpyb";
@@ -153,24 +152,50 @@ test("password strength: a long passphrase of her own passes", () => {
 });
 
 // iOS: three groups of six syllable letters, one capital and one digit.
-function applePassword() {
-  const C = "bcdfghjkmnpqrstvwxz", V = "aeiouy", pick = (s) => s[randomInt(s.length)];
-  const g = [0, 1, 2].map(() => [...(pick(C) + pick(V) + pick(C) + pick(C) + pick(V) + pick(C))]);
-  g[randomInt(3)][randomInt(2) ? 5 : 0] = String(randomInt(10));
-  for (;;) {
-    const [a, b] = [randomInt(3), randomInt(6)];
-    if (/[a-z]/.test(g[a][b])) { g[a][b] = g[a][b].toUpperCase(); break; }
-  }
-  return g.map((x) => x.join("")).join("-");
+// Seeded, so every run checks the same passwords.
+function applePasswords(seed) {
+  let a = seed >>> 0;
+  const rand = (n) => { // mulberry32
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return Math.floor((((t ^ (t >>> 14)) >>> 0) / 4294967296) * n);
+  };
+  const C = "bcdfghjkmnpqrstvwxz", V = "aeiouy", pick = (s) => s[rand(s.length)];
+  return () => {
+    const g = [0, 1, 2].map(() => [...(pick(C) + pick(V) + pick(C) + pick(C) + pick(V) + pick(C))]);
+    g[rand(3)][rand(2) ? 5 : 0] = String(rand(10));
+    for (;;) {
+      const [x, y] = [rand(3), rand(6)];
+      if (/[a-z]/.test(g[x][y])) { g[x][y] = g[x][y].toUpperCase(); break; }
+    }
+    return g.map((x) => x.join("")).join("-");
+  };
 }
 
-test("password strength: random 20-character iOS suggested passwords always pass", () => {
-  for (let i = 0; i < 20_000; i++) {
-    const pw = applePassword();
+test("password strength: random iOS suggested passwords pass the word and pattern checks too", () => {
+  const next = applePasswords(20261203);
+  for (let i = 0; i < 20; i++) {
+    const pw = next();
     assert.equal(pw.length, 20);
     assert.ok(isAppleSuggested(pw), pw);
     assert.equal(passwordProblem(pw), null, pw);
   }
+  // Over many, a few contain a word or a run by chance ("nadmin", "gocdef"):
+  // refused, and she picks another suggestion. Keep that rare.
+  let refused = 0;
+  for (let i = 0; i < 20_000; i++) if (passwordProblem(next()) !== null) refused++;
+  assert.ok(refused < 60, `${refused} of 20000 refused`);
   // Even an unlucky one with repeated syllables.
   assert.equal(passwordProblem("2iqWiq-qipwiq-xiqwiq"), null);
+});
+
+test("password strength: a typed password in iOS's format gets the word and pattern checks", () => {
+  for (const pw of ["qwerty-qwerty-Qwert1", "Passwo-rdxumg-tevaz7", "admin1-Xumgok-tevazo", "zxcvbn-Xumgok-tevaz1"]) {
+    assert.ok(isAppleSuggested(pw), pw);
+    assert.ok(["word", "pattern"].includes(passwordProblem(pw)), pw);
+  }
+  assert.equal(passwordProblem("qwerty-qwerty-Qwert1"), "word");
+  assert.equal(passwordProblem("bacdef-xumgok-Tevaz7"), "pattern"); // "cdef"
+  assert.equal(passwordProblem("xumgok-xumgok-Xumgo7"), "pattern"); // a group twice
 });
