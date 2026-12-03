@@ -5,7 +5,7 @@ import { Sync, findBackup, connect, restoreToCopy, listBackup, putText, behindDa
 import { open, seal } from "../crypto.js";
 import { Store } from "../store.js";
 import { loadedStore, freshIdb, mockWorker, testKeys, dump, Clock, BASE, MIN, settle } from "./helpers.js";
-import { openDB } from "../store.js";
+import { openDB, pendingConflicts } from "../store.js";
 
 const PW = "test password, long enough!";
 
@@ -1063,4 +1063,42 @@ test("an unknown syncedAt stays unknown through an unchanged-head check, so a la
   await again.sync.check();
   assert.equal((await again.store.current()).text, "мои записи");
   assert.deepEqual(await kept(again.store, "conflict"), ["старое"]);
+});
+
+test("a conflict whose text could not be fetched is tried again soon, without waiting for a check", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const a = await phone(w, clock, { text: "А" });
+  await a.sync.upload();
+  const b = await phone(w, clock);
+  await b.store.save("Б от другого телефона");
+  await b.sync.upload({ force: true, parent: w.head(a.keys.id) });
+  await a.store.save("А2");
+  let failing = 3;
+  a.sync.fetch = async (url, init = {}) => {
+    if (url.includes("/v/") && failing-- > 0) return new Response("", { status: 503 }); // a server hiccup
+    return w.fetch(url, init);
+  };
+  await a.sync.upload();
+  assert.equal((await a.store.getMeta("sync")).pendingConflicts.length, 1);
+  await clock.advance(60_000);                     // no check, no typing: only the retry timer
+  assert.deepEqual(await kept(a.store, "conflict"), ["Б от другого телефона"]);
+  assert.deepEqual((await a.store.getMeta("sync")).pendingConflicts, []);
+  assert.equal(clock.pending(), 0, "no retry left once kept");
+});
+
+test("the conflict queue holds each key once, and a key is never fetched and pinned twice at once", async () => {
+  const q = pendingConflicts({ pendingConflict: "a", pendingConflicts: [{ key: "b", uploaded: null }, { key: "a", uploaded: { length: 1, blank: false } }, { key: "b", uploaded: null }] });
+  assert.deepEqual(q.map((c) => c.key), ["b", "a"]);
+  assert.deepEqual(q[1].uploaded, { length: 1, blank: false }, "the entry that knows the upload wins over the legacy key");
+  const clock = new Clock(), w = mockWorker(clock);
+  const b = await phone(w, clock, { text: "длинный текст другого телефона" });
+  await b.sync.upload();
+  const key = w.head(b.keys.id);
+  const a = await phone(w, clock, { text: "x", sync: { lastServerKey: key, syncedText: "x", syncedAt: 1, dirty: false,
+    pendingConflicts: [{ key, uploaded: { length: 1, blank: false } }, { key, uploaded: { length: 1, blank: false } }] } });
+  const pins = () => w.puts().filter((r) => r.headers["quick-keep"] === "1").length;
+  await Promise.all([a.sync.check(), a.sync.check()]);
+  assert.equal(pins(), 1);
+  assert.deepEqual(await kept(a.store, "conflict"), ["длинный текст другого телефона"]);
+  assert.deepEqual((await a.store.getMeta("sync")).pendingConflicts, []);
 });

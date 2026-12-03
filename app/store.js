@@ -31,8 +31,10 @@ const dayOf = (ms) => new Date(ms).toDateString(); // local calendar day
 // first: [{ key, uploaded: { length, blank } }]. `uploaded` describes the
 // text whose PUT replaced that head, so the pin decision (did ours cut it
 // down?) survives a relaunch. Older builds kept one key in `pendingConflict`.
+// One entry per key: a key queued twice is kept once (its first entry).
 export function pendingConflicts(sync) {
-  const queue = [...(sync?.pendingConflicts ?? [])];
+  const queue = [];
+  for (const c of sync?.pendingConflicts ?? []) if (c?.key && !queue.some((q) => q.key === c.key)) queue.push(c);
   const legacy = sync?.pendingConflict;
   if (legacy && !queue.some((c) => c.key === legacy)) queue.unshift({ key: legacy, uploaded: null });
   return queue;

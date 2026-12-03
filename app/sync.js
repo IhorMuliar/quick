@@ -11,7 +11,11 @@ export const MAX_BACKOFF = 5 * 60_000;
 export const KEEPALIVE_LIMIT = 64 * 1024;
 export const NOTICE_AFTER = 3 * 24 * 60 * 60_000;
 export const MAX_BODY = 8 * 1024 * 1024; // the Worker refuses larger bodies (413)
-export const RESTORE_LOOK = 5; // a restore reads the head and the newest 5 unpinned and 5 pinned versions
+export const RESTORE_LOOK = 5;
+// A conflict whose text could not be fetched is tried again soon (2 s,
+// doubling up to a minute), well before the server could prune it (only
+// after 100 newer versions).
+export const CONFLICT_RETRY_MAX = 60_000; // a restore reads the head and the newest 5 unpinned and 5 pinned versions
 
 const blank = (t) => !t || t.trim() === "";
 // Clearing or halving: the previous text is pinned on the server first.
@@ -51,6 +55,9 @@ export class Sync {
     this.backoff = 0;
     this.pinned = null;   // the last text pinned with Quick-Keep
     this.refused = null;  // the text the Worker refused for good (413/400)
+    this.keeping = new Set();   // conflict keys being fetched now (never twice at once)
+    this.conflictRetry = null;  // the next try at queued conflicts
+    this.conflictBackoff = 0;
   }
 
   // ---- triggers ----
@@ -91,7 +98,7 @@ export class Sync {
     // That key is not the head: never a parent, never lastServerKey.
     const head = res.ok && res.headers.get("Quick-Fallback") !== "1" ? res.headers.get("Quick-Key") : null;
     const sync = (await this.store.getMeta("sync")) ?? {};
-    for (const c of pendingConflicts(sync)) await this.#keepOther(c);
+    await this.#keepQueued();
     const cur = await this.store.current();
     if (cur === undefined) return this.#recover(sync, payload);
     const local = cur.text;
@@ -224,7 +231,7 @@ export class Sync {
       this.backoff = 0;
       this.refused = null;
       this.onNotice("ok");
-      if (other) await this.#keepOther(other);
+      if (other && (await this.#keepOther(other)) === "retry") this.#retryConflicts();
     } catch (e) {
       if (e.permanent) this.refused = text;
       throw e;
@@ -235,34 +242,70 @@ export class Sync {
     return putText({ keys: this.keys, base: this.base, fetch: this.fetch, text, ...opts });
   }
 
+  // Every queued conflict, once. Those whose fetch failed are tried again soon.
+  async #keepQueued() {
+    const sync = (await this.store.getMeta("sync")) ?? {};
+    let again = false;
+    for (const c of pendingConflicts(sync)) if ((await this.#keepOther(c)) === "retry") again = true;
+    if (again) this.#retryConflicts();
+    else this.conflictBackoff = 0;
+  }
+
+  #retryConflicts() {
+    this.conflictBackoff = Math.min(CONFLICT_RETRY_MAX, this.conflictBackoff ? this.conflictBackoff * 2 : DEBOUNCE);
+    this.clock.clearTimeout(this.conflictRetry);
+    this.conflictRetry = this.clock.setTimeout(() => {
+      this.conflictRetry = null;
+      this.#keepQueued().catch(() => this.#retryConflicts());
+    }, this.conflictBackoff);
+  }
+
   // A normal PUT replaced another head (a conflict): keep that text here too,
   // and pin it if ours cut it down. Every such key waits in the persistent
-  // queue (store.js pendingConflicts) with the size of the text that replaced
-  // it, so the pin decision survives a relaunch; each check tries them again.
-  // Only the key whose text is now kept here (or is gone) leaves the queue.
+  // queue (store.js pendingConflicts, one entry per key) with the size of the
+  // text that replaced it, so the pin decision survives a relaunch. Only the
+  // key whose text is now kept here (or is a definite 404) leaves the queue.
+  // Returns "kept", "retry" (offline, a server error, or the pin did not
+  // land: tried again soon), "stay" (unreadable: tried at each check) or
+  // "busy" (already being fetched).
   async #keepOther({ key, uploaded }) {
-    let res;
+    if (this.keeping.has(key)) return "busy";
+    this.keeping.add(key);
     try {
-      res = await this.fetch(`${this.base}/v/${key}`, { method: "GET" });
-    } catch {
-      return; // offline: try again later
-    }
-    if (!res.ok && res.status !== 404) return;
-    try {
-      const payload = res.ok ? await open(this.keys.encKey, this.keys.id, await res.arrayBuffer()) : null;
-      const text = payload?.text;
-      const local = (await this.store.current())?.text ?? "";
-      // Unknown (queued by an older build): judge by the note as it is now.
-      const cut = uploaded ? !blank(text) && (uploaded.blank || uploaded.length * 2 < text.length) : bigCut(text, local);
-      if (text !== undefined && cut) {
-        // Sealed with its own savedAt (unknown stays unknown), so a pin never
-        // looks newer than it was.
-        await this.#put(text, { keep: true, savedAt: sealedAt(payload.savedAt) });
+      let res, bytes = null;
+      try {
+        res = await this.fetch(`${this.base}/v/${key}`, { method: "GET" });
+        if (!res.ok && res.status !== 404) return "retry";
+        if (res.ok) bytes = await res.arrayBuffer();
+      } catch {
+        return "retry";
       }
-      const differs = text !== undefined && text !== local;
-      await this.store.settleConflict(key, differs ? text : undefined); // gone: nothing to keep
-      if (differs) this.onNotice("conflict");
-    } catch { /* unreadable, or the pin failed: stays queued */ }
+      let payload = null;
+      if (bytes) {
+        try { payload = await open(this.keys.encKey, this.keys.id, bytes); } catch { return "stay"; }
+      }
+      const text = payload?.text;
+      try {
+        const local = (await this.store.current())?.text ?? "";
+        // Unknown (queued by an older build): judge by the note as it is now.
+        const cut = uploaded ? !blank(text) && (uploaded.blank || uploaded.length * 2 < text.length) : bigCut(text, local);
+        if (text !== undefined && cut) {
+          // Sealed with its own savedAt (unknown stays unknown), so a pin never
+          // looks newer than it was. Refused for good (too big): kept here anyway.
+          await this.#put(text, { keep: true, savedAt: sealedAt(payload.savedAt) }).catch((e) => {
+            if (!e.permanent) throw e;
+          });
+        }
+        const differs = text !== undefined && text !== local;
+        await this.store.settleConflict(key, differs ? text : undefined); // a 404: nothing to keep
+        if (differs) this.onNotice("conflict");
+        return "kept";
+      } catch {
+        return "retry";
+      }
+    } finally {
+      this.keeping.delete(key);
+    }
   }
 
   #failed(again, slot = "retry") {
