@@ -54,8 +54,39 @@ export class Clock {
   pending() { return this.timers.size; }
 }
 
+// WebCrypto runs on the libuv thread pool, so its results arrive after some
+// wall-clock time, not after a fixed number of event-loop turns: on a slow or
+// busy machine 30 turns can pass first. Every call is tracked, so settle()
+// waits for it instead of guessing how long it takes.
+const cryptoPending = new Set();
+let cryptoStarted = 0;
+{
+  const subtle = globalThis.crypto.subtle;
+  for (const name of ["encrypt", "decrypt", "digest", "importKey", "exportKey", "deriveBits", "deriveKey",
+    "generateKey", "sign", "verify", "wrapKey", "unwrapKey"]) {
+    const real = subtle[name];
+    Object.defineProperty(subtle, name, {
+      configurable: true, writable: true,
+      value(...args) {
+        cryptoStarted++;
+        const result = real.apply(subtle, args);
+        const done = result.then(() => cryptoPending.delete(done), () => cryptoPending.delete(done));
+        cryptoPending.add(done);
+        return result;
+      },
+    });
+  }
+}
+
+// Let async work settle: no WebCrypto call in flight, and 30 event-loop turns
+// in a row (IndexedDB requests, microtasks) with none started.
 export async function settle() {
-  for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r));
+  let seen = -1;
+  for (let idle = 0; idle < 30; idle++) {
+    if (cryptoPending.size) await Promise.all(cryptoPending);
+    if (seen !== cryptoStarted) { seen = cryptoStarted; idle = 0; }
+    await new Promise((r) => setImmediate(r));
+  }
 }
 
 export function fakeLocks() {
