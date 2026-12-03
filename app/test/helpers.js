@@ -64,7 +64,7 @@ export function fakeLocks() {
     request(name, opts, cb) {
       if (held.has(name)) return Promise.resolve(cb(null));
       held.add(name);
-      return Promise.resolve(cb({ name }));
+      return Promise.resolve(cb({ name })).finally(() => held.delete(name));
     },
   };
 }

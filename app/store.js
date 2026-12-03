@@ -6,8 +6,16 @@ export const DB_NAME = "quick";
 export const MINUTE = 60_000;
 const VERSION_GAP = 5 * MINUTE;
 const KEEP = { version: 100, daily: 30 };
+// Local history budget per kind, in characters: beyond it the oldest go,
+// but never the newest KEEP_ALWAYS. Only `version` and `daily` are pruned.
+export const SIZE_BUDGET = 4_000_000;
+export const KEEP_ALWAYS = 5;
+// Writes to the note itself ask for a flush to disk before they count as done.
+const STRICT = { durability: "strict" };
 
 const blank = (t) => !t || t.trim() === "";
+const later = (a, b) => Math.max(a ?? 0, b ?? 0);
+const kindRange = (kind) => IDBKeyRange.bound([kind, -Infinity], [kind, Infinity]);
 const dayOf = (ms) => new Date(ms).toDateString(); // local calendar day
 
 // Promise for one IDBRequest.
@@ -41,9 +49,8 @@ export function openDB(idb) {
 
 // Newest record of one kind (by `at`), or undefined.
 function newestOf(versions, kind) {
-  const range = IDBKeyRange.bound([kind, -Infinity], [kind, Infinity]);
   return new Promise((resolve, reject) => {
-    const r = versions.index("kindAt").openCursor(range, "prev");
+    const r = versions.index("kindAt").openCursor(kindRange(kind), "prev");
     r.onsuccess = () => resolve(r.result?.value);
     r.onerror = () => reject(r.error);
   });
@@ -88,71 +95,73 @@ export class Store {
 
   #tx(stores, mode = "readwrite") {
     if (!this.loaded) throw new Error("not loaded");
-    return this.db.transaction(stores, mode);
+    const strict = mode === "readwrite" && stores.includes("note");
+    return this.db.transaction(stores, mode, strict ? STRICT : undefined);
+  }
+
+  // Runs fn(tx) as one read-write transaction. Any exception aborts it, so
+  // either everything fn wrote lands or nothing does.
+  async #write(stores, fn) {
+    const tx = this.#tx(stores);
+    try {
+      const result = await fn(tx);
+      await done(tx);
+      return result;
+    } catch (e) {
+      try { tx.abort(); } catch { /* already finished */ }
+      throw e;
+    }
   }
 
   // One transaction: copy what must be kept, then write. Returns the kinds copied.
-  async save(text) {
-    const tx = this.#tx(["note", "versions", "meta"]);
-    const note = tx.objectStore("note"), versions = tx.objectStore("versions");
-    const now = this.now();
-    const cur = await req(note.get("current"));
-    const old = cur?.text;
-    if (old === text) { await done(tx); this.baseline = text; return []; }
-    if (cur === undefined && blank(text)) { await done(tx); return []; } // never write blank over nothing
-    const copied = [];
-    const copy = (kind, t) => { versions.add({ at: now, kind, text: t }); copied.push(kind); };
+  // `keep` (restoring an old version) always keeps the current text as a version.
+  async save(text, { keep = false } = {}) {
+    const copied = await this.#write(["note", "versions", "meta"], async (tx) => {
+      const note = tx.objectStore("note"), versions = tx.objectStore("versions");
+      const now = this.now();
+      const cur = await req(note.get("current"));
+      const old = cur?.text;
+      if (old === text) return [];
+      if (cur === undefined && blank(text)) return null; // never write blank over nothing
+      const copied = [];
+      const copy = (kind, t) => { versions.add({ at: now, kind, text: t }); copied.push(kind); };
 
-    // 1. Someone else changed it since this context last saw it.
-    if (cur !== undefined && old !== this.baseline && !blank(old)) copy("outside", old);
-    if (!blank(old)) {
-      // 2. Clearing or halving.
-      if (blank(text) || text.length * 2 < old.length) copy("before", old);
-      // 3. A timed version before each editing stretch.
-      const v = await newestOf(versions, "version");
-      if (!v || now - v.at >= VERSION_GAP || v.at > now) {
-        if (v?.text !== old) copy("version", old);
+      // 1. Someone else changed it since this context last saw it.
+      if (cur !== undefined && old !== this.baseline && !blank(old)) copy("outside", old);
+      if (!blank(old)) {
+        // 2. Clearing or halving.
+        if (blank(text) || text.length * 2 < old.length) copy("before", old);
+        // 3. A timed version before each editing stretch (and before a restore).
+        const v = await newestOf(versions, "version");
+        if (keep || !v || now - v.at >= VERSION_GAP || v.at > now) {
+          if (v?.text !== old) copy("version", old);
+        }
+        // 4. First save of the day.
+        const d = await newestOf(versions, "daily");
+        if (!d || dayOf(d.at) !== dayOf(now)) copy("daily", old);
       }
-      // 4. First save of the day.
-      const d = await newestOf(versions, "daily");
-      if (!d || dayOf(d.at) !== dayOf(now)) copy("daily", old);
-    }
-    // 5. Write, and mark the backup as behind.
-    note.put({ text, savedAt: now }, "current");
-    await this.#markDirty(tx);
-    await done(tx);
+      // 5. Write, and mark the backup as behind.
+      note.put({ text, savedAt: now }, "current");
+      const meta = tx.objectStore("meta");
+      const sync = await req(meta.get("sync"));
+      if (sync) meta.put({ ...sync, dirty: true }, "sync");
+      return copied;
+    });
+    if (copied === null) return [];
     this.baseline = text;
     await this.#pruneAfter(copied);
     return copied;
   }
 
-  async #markDirty(tx) {
-    const meta = tx.objectStore("meta");
-    const sync = await req(meta.get("sync"));
-    if (sync) meta.put({ ...sync, dirty: true }, "sync");
-  }
-
-  // History page: put an old version back. The current text is kept as a
-  // version first, so restoring only ever adds.
-  async restoreVersion(text) {
-    const tx = this.#tx(["note", "versions", "meta"]);
-    const now = this.now();
-    const cur = await req(tx.objectStore("note").get("current"));
-    const versions = tx.objectStore("versions");
-    if (cur !== undefined && cur.text !== this.baseline && !blank(cur.text)) {
-      versions.add({ at: now, kind: "outside", text: cur.text });
-    }
-    if (!blank(cur?.text)) versions.add({ at: now, kind: "version", text: cur.text });
-    tx.objectStore("note").put({ text, savedAt: now }, "current");
-    await this.#markDirty(tx);
-    await done(tx);
-    this.baseline = text;
-    await this.#pruneAfter(["version"]);
+  // History page: put an old version back through the normal save, with the
+  // current text always kept as a version first, so restoring only ever adds.
+  restoreVersion(text) {
+    return this.save(text, { keep: true });
   }
 
   // Take a text from the backup. Only if the note still holds `expected`;
   // the local text is kept as `remote` first. Throws "changed" otherwise.
-  async adoptRemote(text, expected, serverKey) {
+  async adoptRemote(text, expected, serverKey, savedAt) {
     const tx = this.#tx(["note", "versions", "meta"]);
     const now = this.now();
     const cur = await req(tx.objectStore("note").get("current"));
@@ -167,15 +176,72 @@ export class Store {
     tx.objectStore("note").put({ text, savedAt: now }, "current");
     const meta = tx.objectStore("meta");
     const sync = await req(meta.get("sync"));
-    meta.put({ ...sync, lastServerKey: serverKey, syncedText: text, dirty: false, lastOkAt: now }, "sync");
+    meta.put({ ...sync, lastServerKey: serverKey, syncedText: text, syncedAt: later(sync?.syncedAt, savedAt),
+      dirty: false, lastOkAt: now }, "sync");
     await done(tx);
     this.baseline = text;
+  }
+
+  // Wipe recovery: the note record is gone. Write `text` back as the note,
+  // with the sync state that goes with it, only while the note is still
+  // missing. Throws "changed" if a save got there first.
+  async recoverCurrent(text, syncPatch) {
+    if (blank(text)) throw new Error("blank");
+    await this.#write(["note", "meta"], async (tx) => {
+      if (await req(tx.objectStore("note").get("current")) !== undefined) throw new Error("changed");
+      tx.objectStore("note").put({ text, savedAt: this.now() }, "current");
+      const meta = tx.objectStore("meta");
+      meta.put({ ...(await req(meta.get("sync"))), ...syncPatch }, "sync");
+    });
+    this.baseline = text;
+  }
+
+  // Setup and restore: the key, the sync state and (if a copy was found) its
+  // text go in one transaction, so a kill in between cannot leave a key
+  // without the note it belongs to. A blank note takes the copy's text; a
+  // non-blank one stays, and the copy's text is kept as `conflict`.
+  // `remote` = { text, key, savedAt } or null. Returns { text, conflict }.
+  async connect(key, remote) {
+    const r = await this.#write(["note", "versions", "meta"], (tx) => this.#connect(tx, key, remote));
+    if (r.wrote) this.baseline = r.text;
+    return { text: r.text, conflict: r.conflict };
+  }
+
+  async #connect(tx, key, remote) {
+    const now = this.now();
+    const cur = await req(tx.objectStore("note").get("current"));
+    const local = cur?.text ?? "";
+    let sync = { lastServerKey: null, syncedText: "", syncedAt: null, dirty: !blank(local), lastOkAt: now, pendingConflict: null };
+    let text = local, conflict = false;
+    if (remote) {
+      sync = { ...sync, lastServerKey: remote.key, syncedText: remote.text, syncedAt: remote.savedAt ?? null, dirty: false };
+      if (blank(local) && !blank(remote.text)) {
+        tx.objectStore("note").put({ text: remote.text, savedAt: now }, "current");
+        text = remote.text;
+      } else if (!blank(local) && local !== remote.text) {
+        tx.objectStore("versions").add({ at: now, kind: "conflict", text: remote.text });
+        sync.dirty = conflict = true;
+      }
+    }
+    tx.objectStore("meta").put(key, "key");
+    tx.objectStore("meta").put(sync, "sync");
+    return { text, conflict, wrote: text !== local };
   }
 
   // Keep a text as a version without touching the note (e.g. `conflict`).
   async addVersion(kind, text) {
     const tx = this.#tx(["versions"]);
     tx.objectStore("versions").add({ at: this.now(), kind, text });
+    await done(tx);
+  }
+
+  // The Worker reported a conflict and its text has been fetched: keep the
+  // text (unless undefined) and clear the reminder, together.
+  async settleConflict(text) {
+    const tx = this.#tx(["versions", "meta"]);
+    if (text !== undefined) tx.objectStore("versions").add({ at: this.now(), kind: "conflict", text });
+    const meta = tx.objectStore("meta");
+    meta.put({ ...(await req(meta.get("sync"))), pendingConflict: null }, "sync");
     await done(tx);
   }
 
@@ -201,14 +267,17 @@ export class Store {
     await done(tx);
   }
 
-  // After an upload of `text` as `serverKey`: still dirty if she typed since.
-  async markSynced(text, serverKey) {
+  // After an upload of `text` as `serverKey` (sealed with `savedAt`): still
+  // dirty if she typed since. `conflictKey`: the other head the Worker
+  // reported, remembered until its text is kept here.
+  async markSynced(text, serverKey, savedAt, conflictKey) {
     const tx = this.#tx(["note", "meta"]);
     const cur = await req(tx.objectStore("note").get("current"));
     const meta = tx.objectStore("meta");
     const sync = await req(meta.get("sync"));
-    meta.put({ ...sync, lastServerKey: serverKey, syncedText: text,
-      dirty: (cur?.text ?? "") !== text, lastOkAt: this.now() }, "sync");
+    meta.put({ ...sync, lastServerKey: serverKey, syncedText: text, syncedAt: later(sync?.syncedAt, savedAt),
+      dirty: (cur?.text ?? "") !== text, lastOkAt: this.now(),
+      pendingConflict: conflictKey ?? sync?.pendingConflict ?? null }, "sync");
     await done(tx);
   }
 
@@ -218,24 +287,24 @@ export class Store {
     }
   }
 
-  // The only delete in the app. Keeps the newest KEEP[kind] of one kind;
-  // does nothing while any of them is dated in the future.
+  // The only delete in the app. Walking newest first, it keeps the newest
+  // KEEP[kind] of one kind, and of those only as many as fit SIZE_BUDGET,
+  // but always the newest KEEP_ALWAYS. Does nothing while any of them is
+  // dated in the future.
   async prune(kind) {
-    const keep = KEEP[kind];
     const tx = this.#tx(["versions"]);
-    const index = tx.objectStore("versions").index("kindAt");
-    const range = IDBKeyRange.bound([kind, -Infinity], [kind, Infinity]);
-    const count = await req(index.count(range));
-    const newest = await newestOf(tx.objectStore("versions"), kind);
-    let extra = count - keep;
-    if (extra > 0 && newest.at <= this.now()) {
+    const versions = tx.objectStore("versions");
+    const newest = await newestOf(versions, kind);
+    if (newest && newest.at <= this.now()) {
       await new Promise((resolve, reject) => {
-        const r = index.openCursor(range, "next"); // oldest first
+        let i = 0, size = 0;
+        const r = versions.index("kindAt").openCursor(kindRange(kind), "prev");
         r.onsuccess = () => {
           const c = r.result;
-          if (!c || extra <= 0) return resolve();
-          c.delete();
-          extra--;
+          if (!c) return resolve();
+          size += c.value.text.length;
+          if (i >= KEEP[kind] || (i >= KEEP_ALWAYS && size > SIZE_BUDGET)) c.delete();
+          i++;
           c.continue();
         };
         r.onerror = () => reject(r.error);
@@ -245,13 +314,21 @@ export class Store {
   }
 }
 
-// One editor per storage. Resolves true while this context holds the lock.
+// One editor per storage. Resolves true while this context holds the lock,
+// which it keeps until releaseEditorLock() or until the page goes away.
+let releaseLock = () => {};
 export function acquireEditorLock(locks) {
   if (!locks?.request) return Promise.resolve(false);
   return new Promise((resolve) => {
     locks.request("quick-editor", { ifAvailable: true }, (lock) => {
       resolve(lock !== null);
-      return lock ? new Promise(() => {}) : undefined; // hold until the page goes away
+      return lock ? new Promise((r) => { releaseLock = r; }) : undefined;
     }).catch(() => resolve(false));
   });
+}
+
+// Leaving for another page of the app (which may keep this one in the
+// back-forward cache): let that page take the lock.
+export function releaseEditorLock() {
+  releaseLock();
 }

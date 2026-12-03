@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { IDBObjectStore } from "fake-indexeddb";
-import { Store, acquireEditorLock, openDB, req } from "../store.js";
-import { freshIdb, loadedStore, dump, Clock, MIN, fakeLocks } from "./helpers.js";
+import { Store, acquireEditorLock, releaseEditorLock, openDB, req, SIZE_BUDGET, KEEP_ALWAYS } from "../store.js";
+import { freshIdb, loadedStore, dump, Clock, MIN, fakeLocks, settle } from "./helpers.js";
 
 const kinds = async (store) => (await store.listVersions()).map((v) => v.kind).sort();
 const ofKind = async (store, kind) => (await store.listVersions()).filter((v) => v.kind === kind);
@@ -162,10 +162,20 @@ test("conflict: addVersion keeps a text without touching the note", async () => 
 });
 
 test("restoring a version keeps the current text as a version first", async () => {
-  const { store } = await withNote("сейчас");
+  const { store, clock } = await withNote("сейчас");
+  await store.addVersion("version", "раньше");
+  clock.t += MIN; // a recent version would normally suppress the timed copy
   await store.restoreVersion("давно");
   assert.equal((await store.current()).text, "давно");
   assert.equal((await ofKind(store, "version"))[0].text, "сейчас");
+});
+
+test("restoring a version goes through the normal save: a big shrink keeps `before`, the backup is marked behind", async () => {
+  const { store } = await withNote("длинный текст, который сейчас в заметке");
+  await store.setMeta("sync", { lastServerKey: "k", syncedText: "длинный текст, который сейчас в заметке", dirty: false });
+  const copied = await store.restoreVersion("коротко");
+  assert.ok(copied.includes("before") && copied.includes("version"));
+  assert.equal((await store.getMeta("sync")).dirty, true);
 });
 
 test("taking the backup's text is refused if the note changed meanwhile", async () => {
@@ -189,6 +199,81 @@ test("a save marks the backup dirty in the same transaction", async () => {
   assert.equal((await store.getMeta("sync")).dirty, true);
 });
 
+test("writes to the note ask for strict durability", async () => {
+  const { store } = await withNote("один");
+  const seen = [];
+  const real = store.db.transaction.bind(store.db);
+  store.db.transaction = (stores, mode, opts) => { seen.push([[].concat(stores).join(","), mode, opts?.durability]); return real(stores, mode, opts); };
+  await store.save("один два");
+  await store.setMeta("sync", {});
+  await store.markSynced("один два", "k", 1);
+  await store.current();
+  const noteWrites = seen.filter(([s, m]) => s.includes("note") && m === "readwrite");
+  assert.ok(noteWrites.length >= 2);
+  assert.ok(noteWrites.every(([, , d]) => d === "strict"), JSON.stringify(seen));
+});
+
+// ---------- setup and restore commit ----------
+
+const KEY = { id: "0".repeat(32), writeToken: "1".repeat(64), device: "d" };
+
+test("connect: a blank note takes the copy's text; key, note and sync state land together", async () => {
+  const { store, idb } = await loadedStore();
+  const r = await store.connect(KEY, { text: "из копии", key: "k1", savedAt: 5 });
+  assert.deepEqual(r, { text: "из копии", conflict: false });
+  const again = new Store({ idb });
+  await again.load();
+  assert.equal((await again.current()).text, "из копии");
+  assert.deepEqual(await again.getMeta("key"), KEY);
+  const sync = await again.getMeta("sync");
+  assert.equal(sync.lastServerKey, "k1");
+  assert.equal(sync.syncedText, "из копии");
+  assert.equal(sync.syncedAt, 5);
+  assert.equal(sync.dirty, false);
+});
+
+test("connect: a non-blank note stays, the copy's text is kept as `conflict`", async () => {
+  const { store } = await withNote("на телефоне");
+  const r = await store.connect(KEY, { text: "из копии", key: "k1", savedAt: 5 });
+  assert.deepEqual(r, { text: "на телефоне", conflict: true });
+  assert.equal((await store.current()).text, "на телефоне");
+  assert.equal((await ofKind(store, "conflict"))[0].text, "из копии");
+  assert.equal((await store.getMeta("sync")).dirty, true);
+});
+
+test("connect is atomic: a failure part-way writes neither key, sync state nor note", async () => {
+  const { store, idb } = await loadedStore();
+  const before = await dump(idb);
+  const original = IDBObjectStore.prototype.put;
+  let calls = 0;
+  IDBObjectStore.prototype.put = function (...a) { if (++calls === 3) throw new Error("killed"); return original.apply(this, a); };
+  try {
+    await assert.rejects(store.connect(KEY, { text: "из копии", key: "k1", savedAt: 5 }));
+  } finally { IDBObjectStore.prototype.put = original; }
+  assert.equal(calls, 3);
+  assert.equal(await dump(idb), before);
+  assert.equal(await store.getMeta("key"), undefined);
+});
+
+test("recoverCurrent writes the note back only while it is missing, never blank", async () => {
+  const { store } = await loadedStore();
+  await store.setMeta("sync", { lastServerKey: "k0", syncedText: "x", dirty: false });
+  await assert.rejects(store.recoverCurrent("  ", {}), /blank/);
+  await store.recoverCurrent("вернула", { lastServerKey: "k1", dirty: false });
+  assert.equal((await store.current()).text, "вернула");
+  assert.equal((await store.getMeta("sync")).lastServerKey, "k1");
+  await assert.rejects(store.recoverCurrent("другое", {}), /changed/);
+  assert.equal((await store.current()).text, "вернула");
+});
+
+test("settleConflict keeps the other text and clears the reminder together", async () => {
+  const { store } = await withNote("моё");
+  await store.setMeta("sync", { pendingConflict: "k9" });
+  await store.settleConflict("чужое");
+  assert.equal((await ofKind(store, "conflict"))[0].text, "чужое");
+  assert.equal((await store.getMeta("sync")).pendingConflict, null);
+});
+
 // ---------- pruning ----------
 
 test("prune keeps the newest 100 versions and 30 dailies", async () => {
@@ -204,6 +289,23 @@ test("prune keeps the newest 100 versions and 30 dailies", async () => {
   assert.equal(v[0].text, "текст");          // the one just written survives
   assert.equal(v.at(-1).text, "v5");         // oldest five went
   assert.equal((await ofKind(store, "before")).length, 120); // other kinds are never pruned
+});
+
+test("prune also keeps local history within a size budget, but never the newest few", async () => {
+  const { store, clock } = await withNote("текст");
+  const big = "я".repeat(Math.ceil(SIZE_BUDGET / 3));
+  for (let i = 0; i < 8; i++) { clock.t += 1; await store.addVersion("version", `${i}${big}`); }
+  for (let i = 0; i < 3; i++) { clock.t += 1; await store.addVersion("before", big); }
+  await store.prune("version");
+  const v = await ofKind(store, "version");
+  assert.equal(v.length, KEEP_ALWAYS); // over budget after 3, but the newest 5 always stay
+  assert.deepEqual(v.map((x) => x.text[0]), ["7", "6", "5", "4", "3"]);
+  assert.equal((await ofKind(store, "before")).length, 3); // never pruned
+
+  const small = await withNote("текст");
+  for (let i = 0; i < 20; i++) { small.clock.t += 1; await small.store.addVersion("version", `${i}`.padEnd(SIZE_BUDGET / 10, "я")); }
+  await small.store.prune("version");
+  assert.equal((await ofKind(small.store, "version")).length, 10); // the newest ten fit the budget
 });
 
 test("prune is skipped while any version is future-dated", async () => {
@@ -255,6 +357,9 @@ test("one editor per storage: the second context gets no lock", async () => {
   assert.equal(await acquireEditorLock(locks), true);
   assert.equal(await acquireEditorLock(locks), false);
   assert.equal(await acquireEditorLock(undefined), false);
+  releaseEditorLock(); // leaving for the versions page hands the lock over
+  await settle();
+  assert.equal(await acquireEditorLock(locks), true);
 });
 
 test("raw IndexedDB sanity: versions are indexed by kind and time", async () => {
