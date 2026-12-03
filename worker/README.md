@@ -3,7 +3,7 @@
 The backup service for Quick. It stores encrypted envelopes that the phone made
 with a key derived from her password, and hands them back. It never receives
 the password or the key, never decrypts, and logs nothing. The whole service is
-[`src/index.js`](src/index.js), about 280 lines with no dependencies.
+[`src/index.js`](src/index.js), about 330 lines with no dependencies.
 Design: [`../docs/storage-design.md`](../docs/storage-design.md), section 3.
 
 ## Endpoints
@@ -14,10 +14,10 @@ name (see below).
 | Request | Answer |
 |---|---|
 | `PUT /v1/n/:id` | Stores the body as a new version and makes it the head: `201 {key, prevHead, conflict}`. With `Quick-Keep: 1`: stores a pinned version, head untouched: `201 {key, pinned: true}` |
-| `GET /v1/n/:id` | The head's envelope (`application/octet-stream`, header `Quick-Key`), or 404 |
+| `GET /v1/n/:id` | The head's envelope (`application/octet-stream`, header `Quick-Key`). With no readable head (only pins so far) it serves the newest unpinned version, else the newest pin, and adds `Quick-Fallback: 1`. 404 only when the id has no versions |
 | `GET /v1/n/:id/v/:key` | That version, or 404 |
-| `GET /v1/n/:id/list` | `{head, versions: [{key, at, size, keep}]}`, newest first; `at` is server ms; `head` is a key or null |
-| `GET /v1/n/:id/look` | Plain text: the head's envelope in base64. The evidence page: open it in Safari and see gibberish |
+| `GET /v1/n/:id/list` | `{head, versions: [{key, at, size, keep, pinned}]}`, newest first, pins included; `at` is server ms; `keep` and `pinned` are the same flag; `head` is a key or null |
+| `GET /v1/n/:id/look` | Plain text: the head's envelope in base64, with the same fallback and headers as `GET /v1/n/:id`. The evidence page: open it in Safari and see gibberish |
 
 PUT headers:
 
@@ -27,7 +27,9 @@ PUT headers:
   compared with `crypto.subtle.timingSafeEqual` over the 32-byte digests.
 - `Quick-Parent: <key>`: the head the phone last saw; empty or absent for the
   first upload. `prevHead` is the head this write replaced (null if none) and
-  `conflict` is true when it differs from `Quick-Parent`. A conflicting write
+  `conflict` is true when there was one and it differs from `Quick-Parent`.
+  With no head before the write (a new id, or only pins) `conflict` is false
+  whatever `Quick-Parent` says: nothing was replaced. A conflicting write
   is stored and still becomes the head; the head it replaced stays readable
   under `prevHead`, so the phone can fetch it and keep it. Nothing is rejected
   for a conflict.
@@ -44,18 +46,31 @@ largest accepted plaintext bucket is therefore 4 MiB).
 
 Reads need only the id. Errors are short plain text. A PUT may get 503 after
 its version was stored (name collision, or the head could not be moved after
-8 tries); retrying is safe and only adds a copy.
+8 tries); retrying is safe and only adds a copy. A `Quick-Key` served with
+`Quick-Fallback: 1` is not the head: a PUT naming it as `Quick-Parent` gets
+`conflict: true` unless the id had no head at all.
 
 ### The head
 
-`n/<id>/head` holds the head's key. A normal PUT first stores its version,
-then replaces the pointer with a conditional put (`onlyIf` the etag it read,
-or "does not exist yet"). If another write moved the pointer in between, it
-re-reads and tries again, up to 8 times. Each failed try means another write
-succeeded, so 8 simultaneous writers per id always finish; the phone has one
-request in flight. So every write reports exactly the head it replaced, and of
-two writes from the same parent only one gets `conflict: false`. Ids written
-before the pointer existed use their newest unpinned version as the head.
+`n/<id>/head` holds the head's key. A normal PUT reads the pointer, stores
+its version under a name dated no earlier than that head (server ms, or the
+head's ms + 1 if that is later), then replaces the pointer with a conditional
+put (`onlyIf` the etag it read, or "does not exist yet"). If another write
+moved the pointer in between, it re-reads and tries again, up to 8 times; if
+the new head is newer than its version (the write was delayed), it first
+stores the body again under a name newer than that head. Each failed try
+means another write succeeded, so 8 simultaneous writers per id always
+finish; the phone has one request in flight. So every write reports exactly
+the head it replaced, and of two writes from the same parent only one gets
+`conflict: false`. Ids written before the pointer existed use their newest
+unpinned version as the head.
+
+The pointer therefore only ever moves to a strictly newer name, and pruning
+deletes only versions older than the pointer it read (below). So the head can
+never name a deleted version: whatever pruning deletes is older than a head
+that only moves forward. A delayed write whose first copy was pruned meanwhile
+leaves only that copy's duplicate behind; its answer names the live copy.
+`GET` still falls back (above) rather than 404 if the head were ever missing.
 
 ## Limits, CORS, logs
 
@@ -65,7 +80,8 @@ All via Cloudflare's Rate Limiting binding (`wrangler.toml`); over: 429.
 - 10 failed write authentications (401/403) per minute per IP. Failures never
   count against an id, so junk with a wrong token cannot block her saves.
 - 40 authenticated PUTs per minute per id, counted only after the token
-  matched. The phone uploads once per 2 s debounce with one request in flight,
+  matched or, on a first write, after the claim succeeded (a writer that
+  loses the claim race costs the id nothing). The phone uploads once per 2 s debounce with one request in flight,
   so at most 30 a minute, plus the rare pin before a big deletion.
 - CORS: only `https://quick.oakline.me` (the `APP_ORIGIN` constant at the top
   of `src/index.js`). The app has its own origin because on a shared
@@ -88,21 +104,25 @@ n/<id>/v/<9999999999999 - serverMs>-<16 hex random>[-k]
 
 Version names are 13 digits, so they sort newest first; the random part makes
 them unique (`put` is also conditional on the name not existing). Every PUT
-creates a new version object; the only object ever replaced is the `head`
-pointer.
+creates a new version object (a delayed one may create two); the only object
+ever replaced is the `head` pointer.
 
 ## Pruning (the only delete)
 
 Runs right after a successful PUT, for that id only:
 
 - keep every pinned (`-k`) version, forever;
-- keep the head and the version just written;
+- keep the head and every version newer than it (a write still moving the
+  pointer), and the version just written;
 - keep the newest 100 unpinned versions;
 - keep the newest unpinned version of each UTC day, for days within the last
   365 days;
 - delete the rest of the unpinned versions.
 
-It is skipped entirely while any version is dated later than the server's now.
+It is skipped entirely while any version is dated later than the server's
+now, and while the id has no head pointer (only pins, or written before the
+pointer existed). It reads the pointer first and deletes only versions older
+than it.
 It never touches `n/<id>/auth`, `n/<id>/head` or any name that does not match
 the version pattern exactly. A failed prune does not fail the PUT.
 
@@ -122,9 +142,11 @@ can become an earlier day's newest. The cost is that pins are never reclaimed.
 - A PUT for an id that has versions but no `auth` object gets 409 and is not
   claimed (mirrors the client's wipe guard).
 - The token is checked before the body is read; the id is claimed only after
-  the body has passed the envelope checks.
-- Two writes in the same millisecond list in random order; the head pointer,
-  not the listing, decides which is the head.
+  the body has passed the envelope checks, and the per-id write limit is
+  charged only after that.
+- A write is dated by the server, but never earlier than the head it
+  replaces (head + 1 ms), so dates along the head chain only increase. The
+  head pointer, not the listing, decides which is the head.
 
 ## Test
 

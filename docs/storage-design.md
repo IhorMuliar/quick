@@ -52,20 +52,20 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 **Endpoints:**
 - `PUT /v1/n/:id` (`Bearer writeToken`, `Quick-Parent`) stores a version, makes it the head and returns `{key, prevHead, conflict}`.
 - `PUT` with `Quick-Keep: 1` stores a **pinned** version and returns `{key, pinned: true}`. It never becomes the head, never changes it, and is never pruned.
-- `GET /v1/n/:id[/v/:key]` returns the head (or that version) or 404; `/list` returns `{head, versions}` with keys, dates, sizes and pins.
-- `/look` returns plain text with the head in base64. This is the evidence page.
+- `GET /v1/n/:id[/v/:key]` returns the head (or that version) with its key in `Quick-Key`. With no readable head (only pins so far) it serves the newest unpinned version, else the newest pin, marked `Quick-Fallback: 1`; 404 only when the id has no versions, so a chain of only pins is still found. `/list` returns `{head, versions}` with keys, dates, sizes and pins (`keep` = `pinned`).
+- `/look` returns plain text with the head (same fallback) in base64. This is the evidence page.
 
-**Head and conflicts:** the head pointer moves by conditional put on its etag, retried up to 8 times, so each write reports exactly the head it replaced as `prevHead`. `conflict` is `Quick-Parent ≠ prevHead`, including a lost race. A conflicting write is stored and becomes the head; the replaced head stays readable at `prevHead` for the client to keep.
+**Head and conflicts:** the head pointer moves by conditional put on its etag, retried up to 8 times, so each write reports exactly the head it replaced as `prevHead`. It only moves to strictly newer names: a write is dated no earlier than the head it replaces, and a delayed write that finds a newer head stores its body again under a newer name first. `conflict` is `prevHead ≠ null` and `Quick-Parent ≠ prevHead`, including a lost race; with no head before the write there is nothing to keep. A conflicting write is stored and becomes the head; the replaced head stays readable at `prevHead` for the client to keep.
 
 **Auth:** the first PUT stores the token hash; later ones must match (401/403), compared with `timingSafeEqual` over 32-byte digests. Reads need only the id.
 
 **Never overwrite**: every PUT is a new object. Before a blank or halving upload, the client uploads the previous text with `Quick-Keep`, then the new text as a normal PUT. This leaks one bit: "big deletion".
 
-**Server prune** runs only after a successful PUT. It keeps every pin, the head, the newest 100 unpinned, and the newest unpinned per day for 365 days. It never deletes `auth` or `head`.
+**Server prune** runs only after a successful PUT, and only when the id has a head pointer. It keeps every pin, the head and anything newer, the newest 100 unpinned, and the newest unpinned per day for 365 days. It deletes only versions older than the pointer it read, so, with the pointer moving only forward, the head never names a deleted version. It never deletes `auth` or `head`.
 
 **Envelope:** `0x01‖IV(12)‖AES-GCM ciphertext`, with AAD = id. The plaintext is JSON `{text, savedAt, device}`, padded with spaces to max(16 KiB, next power of two). Bodies over 8 MiB get 413.
 
-**Limits** (Rate Limiting binding, 429): 120 requests/min per IP; 10 failed write auths/min per IP, never charged to the id; 40 authenticated PUT/min per id, above the client's ceiling of 30 (2 s debounce, one in flight). A flood with a valid token can only push out today's versions: pins and earlier days' copies stay.
+**Limits** (Rate Limiting binding, 429): 120 requests/min per IP; 10 failed write auths/min per IP, never charged to the id; 40 authenticated PUT/min per id (charged after the token matched or the claim succeeded), above the client's ceiling of 30 (2 s debounce, one in flight). A flood with a valid token can only push out today's versions: pins and earlier days' copies stay.
 
 **CORS** allows only `https://quick.oakline.me`, the app's own origin (on shared `github.io` any Pages project could read the phone copy). Logs off.
 
@@ -123,7 +123,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 **Automated** (fake-indexeddb, Node WebCrypto, Miniflare; injected clock/fetch):
 - Local: read-only until load; failed open writes nothing; every copy kind; aborted copy keeps `current`; prune limits; wipe guard; opening writes nothing; typing never replaced; lock.
 - Crypto: test vector; tamper/AAD/wrong password fail; padding; Russian round-trip.
-- Worker: no overwrite, auth (timing-safe), prune, pins never head or pruned, conflict flag under parallel PUTs, 413, each 429 limit, flood retention, CORS, `/look`.
+- Worker: no overwrite, auth (timing-safe), prune, pins never head or pruned, conflict flag under parallel PUTs, a delayed PUT never leaves the head on a pruned version, a pins-only chain is found, 413, each 429 limit (a lost claim costs the id nothing), flood retention, CORS, `/look`.
 - Sync: debounce, hide flush, offline retry, every launch branch including rollback, 404 never creates, `Quick-Keep`, key loss.
 - A mutation run as in Note.
 
