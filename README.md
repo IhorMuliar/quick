@@ -15,13 +15,14 @@ Screens from the local check: `design/screens/`.
 | `app/` | |
 |---|---|
 | `index.html`, `app.css`, `main.js` | The sheet, the two arrows, setup and restore forms. UI wiring only. |
-| `store.js` | The note in IndexedDB: save rules, versions, pruning (the only delete), wipe guard, editor lock. |
-| `crypto.js` | PBKDF2 → HKDF keys, AES-GCM envelope with padding. The only thing that leaves the phone is `seal()`'s output. |
-| `sync.js` | Upload timing, launch check (fast-forward / conflict / rollback), `Quick-Keep`, restore. |
-| `config.js` | `BACKUP_URL`, `TOP_ARROW`, source links. |
-| `history.html`, `history.js` | Old versions (phone and backup), read-only preview, «Вернуть эту версию». Not linked from the app. |
-| `check.html`, `check.js` | «Как проверить, что читать можете только вы». Not linked; `check.html#<id>` fills in the «Посмотреть копию» link. |
-| `sw.js` | Offline start: cache-first for the app's own files only; never touches other origins. |
+| `store.js` | The note in IndexedDB: save rules, versions, pruning (the only delete, by count and size), wipe guard, one-transaction setup/restore commit, editor lock. |
+| `crypto.js` | PBKDF2 → HKDF keys, AES-GCM envelope with padding, password strength. The only thing that leaves the phone is `seal()`'s output. |
+| `sync.js` | Upload timing, launch check (fast-forward only on a newer sealed `savedAt`, else conflict), wipe recovery, pins, setup/restore lookup. |
+| `config.js` | `BACKUP_URL` (the one source of truth), `TOP_ARROW`, source links. |
+| `history.html`, `history.js` | Old versions (phone and backup), read-only preview, «Вернуть эту версию», and the first bytes of the copy as the server sends them. In the app: hold the top arrow for a second, or tap the conflict line. |
+| `check.html`, `check.js` | «Как проверить, что читать можете только вы». Not linked; links only to the code and its changes. |
+| `sw.js` | Offline start: cache-first for the app's own files only; never touches other origins. `CACHE` is a hash of those files. |
+| `CNAME` | `quick.oakline.me`, the Pages custom domain. |
 | `manifest.webmanifest`, `icons/` | Name «Quick»; icon is the "lines on a page" icon from Draft (`draft/design/icons/icon-1.png`, resized). |
 | `test/`, `package.json` | Dev only, never served. |
 
@@ -33,34 +34,45 @@ cd app && npm install && npm test
 
 Node 22+. `fake-indexeddb` stands in for IndexedDB, Node's WebCrypto for the
 browser's, and `test/helpers.js` has a mock of the Worker that follows the
-contract. Covers the storage-design test plan for the client: every copy kind,
-aborted copies, pruning, wipe guard, read-only until load, failed open, lock;
-the crypto test vector (checked against an independent `node:crypto`
-derivation), tamper/AAD/wrong password, padding, Russian round-trip; debounce,
-20 s cadence, hide flush, offline back-off, every launch branch including
-rollback, 404 never creates, `Quick-Keep`, key loss; that every request carries
-only padded ciphertext; and static checks of the CSP, service worker and icons.
-A mutation run (23 deliberate breaks of these rules) was caught by the tests.
+contract (head pointer, pins that never become the head, `/list` = `{head,
+versions}`). Covers the storage-design test plan for the client: every copy
+kind, aborted copies, pruning by count and size, strict durability, wipe guard,
+read-only until load, failed open, lock; the atomic setup/restore commit; the
+crypto test vector (checked against an independent `node:crypto` derivation),
+tamper/AAD/wrong password, padding, Russian round-trip, password strength;
+debounce, 20 s cadence, hide flush, offline back-off, every launch branch
+including rollback and a replayed old head, no blank upload after a partial
+wipe, setup over an existing copy, 404 never creates, the pin contract,
+conflicts never dropped, 413/400 stop retrying, key loss; that every request
+carries only padded ciphertext; and static checks of the CSP, placeholder URL,
+cache version, service worker and icons.
 
 ## Deploy
 
-1. **Backup URL, two places.** Set `BACKUP_URL` in `app/config.js`, and put the
-   same origin in the CSP `connect-src` of `app/index.html` and
-   `app/history.html`. `npm test` fails if they disagree.
-2. **Pages.** Repository Settings → Pages → Source: GitHub Actions.
-   `.github/workflows/pages.yml` publishes `app/` unchanged (minus tests) to
-   https://ihormuliar.github.io/quick/. All paths are relative.
-3. **Updates.** Bump `CACHE` in `app/sw.js` with every change to a file in
-   `app/`, or phones keep the old copy. The new version is used after the app
-   is fully closed and reopened.
-4. **Worker.** Its CORS must allow `https://ihormuliar.github.io`. Ids are 32
-   lowercase hex characters, write tokens 64; the head's key comes back in
-   `Quick-Key`.
+1. **Backup URL, one value.** `BACKUP_URL` in `app/config.js` is the source of
+   truth (now `https://quick-backup.svintok.workers.dev`); every request is
+   built from it. A meta CSP cannot be computed at run time and the served
+   files must match git byte for byte, so the CSP `connect-src` of
+   `app/index.html` and `app/history.html` repeats its origin, and `npm test`
+   fails if it differs or if the URL is a placeholder.
+2. **Pages.** Repository Settings → Pages → Source: GitHub Actions; custom
+   domain `quick.oakline.me` (also in `app/CNAME`), with a DNS CNAME to
+   `ihormuliar.github.io`, and «Enforce HTTPS». `.github/workflows/pages.yml`
+   runs `npm test`, refuses a placeholder, then publishes `app/` unchanged
+   (minus tests) to https://quick.oakline.me/. Her own origin: no other Pages
+   project shares its storage or its `'self'`. All paths are relative.
+3. **Updates.** `CACHE` in `app/sw.js` is a hash of the cached files; `npm test`
+   (and so the deploy) fails until it matches, and prints the value to paste.
+   Phones use the new version after the app is fully closed and reopened.
+4. **Worker.** Its CORS must allow exactly `https://quick.oakline.me`. Ids are
+   32 lowercase hex characters, write tokens 64; the head's key comes back in
+   `Quick-Key`; `Quick-Keep: 1` stores a pin that never becomes the head.
 5. **Real iPhone checks** (storage-design §7) cannot be automated: `persist()`,
    kill mid-typing, reboot, password save and autofill under the CSP, CryptoKey
    after relaunch, upload on app switch and lock, offline launch, delete and
    re-add the icon then restore, Safari tab, second icon, PBKDF2 under 3 s,
-   iCloud restore.
+   iCloud restore, holding the top arrow opens the versions page (and a tap
+   still scrolls), back from it the note is editable.
 
 ## Accepted limits
 
@@ -72,9 +84,11 @@ From [storage-design.md §8](docs/storage-design.md), plus what this build adds:
 - **Metadata is visible:** id, times, size bucket, IP, user agent, the "big deletion" bit.
 - **Forgotten password plus lost phone** loses the backup.
 - **No merge:** devices keep each other's text as versions.
-- **Pruning:** text typed and deleted within 5 minutes is not kept.
+- **Pruning:** text typed and deleted within 5 minutes is not kept. Local `version` and `daily` copies are also capped at about 4 million characters per kind (the newest 5 always stay); `before`, `outside`, `remote` and `conflict` copies are never pruned.
+- **Over-size note:** a note whose sealed JSON is over 4 MiB (about 2 million Cyrillic characters) pads past the Worker's 8 MiB limit. It is not backed up: the app does not retry and shows «Заметка слишком большая для копии в интернете» until the note is shorter. No chunking: her notes are short.
+- **Ordering is by the sender's clock:** a copy is taken over only if the `savedAt` sealed inside it is newer than this phone's last sync. A device whose clock is behind gets a conflict (both kept) instead of a fast-forward.
 - **Updates are trusted:** a malicious or hijacked update (Pages push, service worker) could read the phone copy; CSP cannot stop that. Changes are public, with dates.
-- **CSP uses `'self'`, not hashes**, for scripts and styles (see below). `'self'` is all of `ihormuliar.github.io`, i.e. every Pages site of that account.
+- **CSP uses `'self'`, not hashes**, for scripts and styles (see below). `'self'` is `https://quick.oakline.me`, which serves only this app.
 - **Password cannot be changed.** A new chain means a fresh setup.
 
 ## Differences from the design docs
@@ -86,4 +100,9 @@ From [storage-design.md §8](docs/storage-design.md), plus what this build adds:
 - Setup has a second «Ещё раз» password field (storage-design §2); the mockup
   shows one. iOS fills both with its suggested password.
 - check.html says «несколько небольших файлов» instead of «один небольшой файл».
-- The `#status` facts (last backup, `persisted()`, the `/look` link) are on history.html.
+- The `#status` facts (last backup, `persisted()`) are on history.html, and the
+  evidence is the first bytes of the copy shown there after unlocking, not a
+  `/look` link: a link would carry her id into browser history and screenshots.
+- Setup looks the id up first: a password that already has a copy restores it.
+- The salt string still says `quick.ihormuliar.github.io/v1`. It is only a
+  label, frozen by the test vector; changing it would strand every backup.
