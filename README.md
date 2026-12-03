@@ -50,8 +50,7 @@ blank upload after a partial wipe, setup over an existing copy, no PUT before
 a setup lookup completed or after one that found only unreadable versions,
 restore by greatest sealed `savedAt` (also without a head, never trusting a
 `Quick-Fallback` or pin key as parent), pins sealed with their own text's
-`savedAt` (never another text's), a clear after a pins-only restore uploaded,
-a text restored from an undated pin never replaced by a head, 404 never creates, the pin contract, queued conflicts never
+`savedAt`, 404 never creates, the pin contract, queued conflicts never
 dropped and retried soon, 413/400 stop retrying, key loss; that every request
 carries only padded ciphertext; and static checks of the CSP, placeholder URL,
 cache version, service worker and icons.
@@ -95,7 +94,6 @@ From [storage-design.md §8](docs/storage-design.md), plus what this build adds:
 - **No merge:** devices keep each other's text as versions.
 - **Pruning:** text typed and deleted within 5 minutes is not kept. Local `version` and `daily` copies are also capped at about 4 million characters per kind (the newest 5 always stay); `before`, `outside`, `remote` and `conflict` copies are never pruned.
 - **Over-size note:** a note whose sealed JSON is over 4 MiB (about 2 million Cyrillic characters) pads past the Worker's 8 MiB limit. It is not backed up: the app does not retry and shows «Заметка слишком большая для копии в интернете» until the note is shorter. That refusal is remembered only until the app is relaunched, which tries once more. No chunking: her notes are short.
-- **An undated copy cannot be ordered:** after restoring a text with no sealed date (an undated pin), any different head is a conflict, both kept, never taken over. A pin whose text's date is unknown ranks last on restore; it stays in the copy.
 - **Ordering is by the sender's clock:** a copy is taken over only if the `savedAt` sealed inside it is newer than this phone's last sync. A device whose clock is behind gets a conflict (both kept) instead of a fast-forward.
 - **Updates are trusted:** a malicious or hijacked update (Pages push, service worker) could read the phone copy; CSP cannot stop that. Changes are public, with dates.
 - **CSP uses `'self'`, not hashes**, for scripts and styles (see below). `'self'` is `https://quick.oakline.me`, which serves only this app.

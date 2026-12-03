@@ -6,7 +6,7 @@ Rule zero: **never destroy unaccounted bytes.**
 
 - `note`: `current` = `{text, savedAt}`.
 - `versions`: `{at, kind, text}`. Kinds: `before`, `outside`, `version`, `daily`, `remote`, `conflict`, `recovery`.
-- `meta`: `key` = `{encKey (non-extractable CryptoKey), id, writeToken, device}`; `sync` = `{lastServerKey, syncedText, syncedAt, syncedTextAt, dirty, lastOkAt, pendingConflicts, lookupPending}`. `syncedAt` is the greatest sealed `savedAt` synced so far (the order floor); `syncedTextAt` is the one sealed with `syncedText` itself, `null` if unknown.
+- `meta`: `key` = `{encKey (non-extractable CryptoKey), id, writeToken, device}`; `sync` = `{lastServerKey, syncedText, syncedAt, dirty, lastOkAt, pendingConflicts, lookupPending}`.
 
 Each save is **one transaction**, so any failed copy (or any exception) aborts the overwrite. Transactions that write `note` ask for `durability: "strict"`.
 1. `current` differs from this context's baseline (the text it last read or wrote): copy it as `outside`.
@@ -73,17 +73,17 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 ## 4. Sync
 
-**Upload** 2 s after the last input, every 20 s during nonstop typing, on hide (`keepalive` if ≤ 64 KiB), and at launch if `dirty`. One request in flight. On failure, back off up to 5 min; local is untouched. Never while `current` is missing, and a backup never starts with a blank note. Clearing a copy this phone has synced is uploaded, also right after a restore from a pin or a fallback (no `lastServerKey`: no parent); a blank note that never took the copy is not sent over it.
+**Upload** 2 s after the last input, every 20 s during nonstop typing, on hide (`keepalive` if ≤ 64 KiB), and at launch if `dirty`. One request in flight. On failure, back off up to 5 min; local is untouched. Never while `current` is missing, and a backup never starts with a blank note.
 
 - **Order lives in the ciphertext.** Each payload's `savedAt` = max(now, `syncedAt` + 1). The server's keys and order are only shown, never trusted.
-- **Big deletion** (blank or under half of the last synced text, or of the head being replaced): pin the previous text first (`Quick-Keep: 1`, no parent, never the head), then the normal PUT with the original `Quick-Parent`. Every pin is sealed with the `savedAt` of exactly the text it holds (`syncedTextAt`, or the replaced head's own; `null` if unknown, which ranks last on restore), never the new write's nor the `syncedAt` floor (which may be another text's), so a pin whose cut failed never outranks a newer head.
+- **Big deletion** (blank or under half of the last synced text, or of the head being replaced): pin the previous text first (`Quick-Keep: 1`, no parent, never the head), then the normal PUT with the original `Quick-Parent`. Every pin is sealed with the `savedAt` of the text it holds (`syncedAt`, or the replaced head's own; `null` if unknown), never the new write's, so a pin whose cut failed never outranks a newer head.
 - **`conflict: true`** is never dropped: `prevHead` joins the queue `sync.pendingConflicts` together with the length (and blankness) of the text that replaced it, so the pin decision survives a relaunch. The queue holds each key once. Each entry is fetched and kept as `conflict` (pinned, with its own sealed `savedAt`, if ours cut it down; a pin refused as too big does not block keeping it here), never twice at once, and retried at each check; a fetch that failed (offline, server error, or its pin did not land) is also tried again within the session, 2 s doubling to a minute, long before the server could prune it. Only a key whose text is kept here (or is a 404) leaves the queue. Then «Есть другая версия, она сохранена. Нажмите, чтобы посмотреть.», which opens history.
 - **413 or 400** is permanent (a body over 8 MiB is not even sent): no retries until the text changes, and at once the grey line «Заметка слишком большая для копии в интернете. На телефоне всё сохранено.»
 
 **At launch**, show the local text at once, then fetch the head. A GET marked `Quick-Fallback: 1` served a version that is not the head: it counts as no head and is never a parent or `lastServerKey`.
 - `current` missing: the wipe recovery in §1, then this check again.
 - Head = `lastServerKey`: upload if dirty.
-- Head's sealed `savedAt` strictly newer than `syncedAt` (if known; else only if never synced: no head key and no synced text), local unchanged, nothing typed yet: fast-forward, keeping the local text as `remote`. Fail-closed: when freshness cannot be established (a text restored from an undated pin), non-blank local text is never replaced; the head is a conflict.
+- Head's sealed `savedAt` strictly newer than `syncedAt` (if known; else only if never synced), local unchanged, nothing typed yet: fast-forward, keeping the local text as `remote`.
 - Otherwise (typed, or not newer: a rollback or a replayed old copy): **conflict**. Keep local on screen, save the head as `conflict`, upload local (pinning the head before a big cut), show the conflict line. Both remain on the server.
 
 **Setup and restore** both derive the keys and look the id up first:
@@ -125,7 +125,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 - Local: read-only until load; failed open writes nothing; every copy kind; aborted copy keeps `current`; prune limits; wipe guard; opening writes nothing; typing never replaced; lock.
 - Crypto: test vector; tamper/AAD/wrong password fail; padding; Russian round-trip.
 - Worker: no overwrite, auth (timing-safe), prune, pins never head or pruned, conflict flag under parallel PUTs, a delayed PUT never leaves the head on a pruned version, a pins-only chain is found, 413, each 429 limit (a lost claim costs the id nothing), flood retention, CORS, `/look`.
-- Sync: debounce, hide flush, offline retry, every launch branch including rollback, 404 never creates, `Quick-Keep`, key loss; a failed save blocks leaving for history, also of typing that arrived during the save; two unread conflicts both kept and pinned after a relaunch, a failed conflict fetch retried without a check, one queue entry per key; fail-closed wipe recovery, unknown `syncedAt` kept unknown, `recovery` deduplicated and bounded; no PUT before a setup lookup completes, nor after one that finds only unreadable versions; restore by greatest sealed `savedAt`, from versions without a head, never trusting a `Quick-Fallback` or pin key as parent, pins sealed with their own text's `savedAt` (never one borrowed from another text); a clear after a pins-only restore uploaded, a blank note that never took the copy not; a text restored from an undated pin never replaced by a later head; word and pattern checks on passwords in iOS's format, with seeded random iOS suggestions passing.
+- Sync: debounce, hide flush, offline retry, every launch branch including rollback, 404 never creates, `Quick-Keep`, key loss; a failed save blocks leaving for history, also of typing that arrived during the save; two unread conflicts both kept and pinned after a relaunch, a failed conflict fetch retried without a check, one queue entry per key; fail-closed wipe recovery, unknown `syncedAt` kept unknown, `recovery` deduplicated and bounded; no PUT before a setup lookup completes, nor after one that finds only unreadable versions; restore by greatest sealed `savedAt`, from versions without a head, never trusting a `Quick-Fallback` or pin key as parent, pins sealed with their own text's `savedAt`; word and pattern checks on passwords in iOS's format, with seeded random iOS suggestions passing.
 - A mutation run as in Note.
 
 **Real iPhone:** `persist()`; kill mid-typing; reboot; password save and autofill under the CSP; CryptoKey after relaunch; upload on app switch and lock; offline launch; delete and re-add the icon, then restore; Safari tab; second icon; PBKDF2 under 3 s; iCloud restore.
@@ -145,4 +145,3 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 - **A copy that cannot be read blocks the backup** after a setup whose lookup was deferred: nothing is uploaded over it until it can be read (or she starts over with a new password). The phone keeps everything.
 - **Old `recovery` copies go** once the kind is over 4 million characters; the newest 3 always stay.
 - **Ordering trusts each device's clock** (`savedAt`): a device whose clock is behind causes a conflict, never a loss.
-- **An undated copy cannot be ordered:** after restoring a text with no sealed `savedAt` (an undated pin), every different head is a conflict (both kept), never taken over; and a pin whose text's date is unknown ranks last on restore (it stays in the copy, on history.html).
