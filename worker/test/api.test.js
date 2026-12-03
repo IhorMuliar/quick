@@ -1,0 +1,213 @@
+import { env } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
+import { call, envelope, newId, newToken, put, seedAuth, seedVersion, T0, testEnv } from "./helpers.js";
+
+describe("write and read", () => {
+  it("round-trips the exact bytes through head, /v/:key, /list and /look", async () => {
+    const id = newId();
+    const body = envelope(32768, 42);
+    const res = await put(id, newToken(), { body, parent: "" });
+    expect(res.status).toBe(201);
+    const { key, prevHead, conflict } = await res.json();
+    expect(prevHead).toBeNull();
+    expect(conflict).toBe(false);
+
+    const head = await call(`/v1/n/${id}`);
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Quick-Key")).toBe(key);
+    expect(new Uint8Array(await head.arrayBuffer())).toEqual(body);
+
+    const byKey = await call(`/v1/n/${id}/v/${key}`);
+    expect(new Uint8Array(await byKey.arrayBuffer())).toEqual(body);
+
+    const list = await (await call(`/v1/n/${id}/list`)).json();
+    expect(list.versions).toEqual([{ key, at: T0, size: body.length, keep: false }]);
+
+    const look = await call(`/v1/n/${id}/look`, { origin: null });
+    expect(look.status).toBe(200);
+    expect(look.headers.get("Content-Type")).toMatch(/^text\/plain/);
+    const decoded = Uint8Array.from(atob((await look.text()).trim()), (c) => c.charCodeAt(0));
+    expect(decoded).toEqual(body);
+  });
+
+  it("returns 404 for an unknown id or version, and an empty list", async () => {
+    const id = newId();
+    expect((await call(`/v1/n/${id}`)).status).toBe(404);
+    expect((await call(`/v1/n/${id}/look`)).status).toBe(404);
+    expect((await call(`/v1/n/${id}/v/0000000000001-0123456789abcdef`)).status).toBe(404);
+    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+  });
+
+  it("never overwrites: each PUT is a new version and all stay readable", async () => {
+    const id = newId();
+    const token = newToken();
+    const a = await (await put(id, token, { body: envelope(16384, 1), now: T0 })).json();
+    const b = await (await put(id, token, { body: envelope(16384, 2), now: T0 + 1, parent: a.key })).json();
+    const c = await (await put(id, token, { body: envelope(16384, 3), now: T0 + 2, parent: a.key })).json();
+    expect(new Set([a.key, b.key, c.key]).size).toBe(3);
+    expect(b).toMatchObject({ prevHead: a.key, conflict: false });
+    expect(c).toMatchObject({ prevHead: b.key, conflict: true }); // stale parent: flagged, still stored
+    for (const [v, fill] of [[a, 1], [b, 2], [c, 3]]) {
+      const bytes = new Uint8Array(await (await call(`/v1/n/${id}/v/${v.key}`)).arrayBuffer());
+      expect(bytes[1]).toBe(fill);
+    }
+  });
+
+  it("stores Quick-Keep uploads as pinned -k versions", async () => {
+    const id = newId();
+    const { key } = await (await put(id, newToken(), { keep: "1" })).json();
+    expect(key).toMatch(/-k$/);
+    expect((await (await call(`/v1/n/${id}/list`)).json()).versions[0].keep).toBe(true);
+  });
+});
+
+describe("auth", () => {
+  it("stores only SHA-256 of the write token", async () => {
+    const id = newId();
+    const token = newToken();
+    await put(id, token);
+    const stored = await (await env.BUCKET.get(`n/${id}/auth`)).text();
+    expect(stored).toBe(await seedAuth(newId(), token)); // same hash function
+    expect(stored).not.toContain(token);
+  });
+
+  it("rejects a wrong token with 403 and a missing one with 401, writing nothing", async () => {
+    const id = newId();
+    await put(id, newToken());
+    expect((await put(id, newToken())).status).toBe(403);
+    expect((await put(id, undefined)).status).toBe(401);
+    expect((await call(`/v1/n/${id}`, { method: "PUT", body: envelope(), headers: { Authorization: "Basic x" } })).status).toBe(401);
+    expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toHaveLength(1);
+  });
+
+  it("refuses to claim an id that has versions but no auth object", async () => {
+    const id = newId();
+    await seedVersion(id, T0 - 1000);
+    expect((await put(id, newToken())).status).toBe(409);
+    expect(await env.BUCKET.get(`n/${id}/auth`)).toBeNull();
+  });
+});
+
+describe("body checks (blank, truncated, size)", () => {
+  const token = newToken();
+  it.each([
+    ["empty body", new Uint8Array(0)],
+    ["version byte not 0x01", (() => { const b = envelope(); b[0] = 2; return b; })()],
+    ["unpadded size", envelope(16384).slice(0, 16384 + 28)],
+    ["below 16 KiB padding", envelope(8192)],
+    ["not a power-of-two padding", envelope(20000)],
+  ])("rejects %s with 400 and stores nothing", async (_, body) => {
+    const id = newId();
+    expect((await put(id, token, { body })).status).toBe(400);
+    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+    expect(await env.BUCKET.get(`n/${id}/auth`)).toBeNull();
+  });
+
+  it("accepts the largest padded size under 8 MiB and rejects bodies over 8 MiB with 413", async () => {
+    const id = newId();
+    expect((await put(id, token, { body: envelope(4 * 1024 * 1024) })).status).toBe(201);
+    expect((await put(id, token, { body: envelope(8 * 1024 * 1024) })).status).toBe(413);
+    const huge = await put(id, token, { body: envelope(), headers: { "Content-Length": String(9 * 1024 * 1024) } });
+    expect(huge.status).toBe(413);
+  });
+});
+
+describe("malformed requests", () => {
+  it.each([
+    ["/v1/n/ABCDEF0123456789abcdef0123456789", 400],
+    ["/v1/n/short", 400],
+    ["/v1/n/..%2F..%2Fauth", 400],
+    [`/v1/n/${"a".repeat(32)}/v/not-a-key`, 400],
+    [`/v1/n/${"a".repeat(32)}/v/0000000000001-0123456789abcdef-x`, 400],
+    [`/v1/n/${"a".repeat(32)}/auth`, 404],
+    ["/v1/n/", 404],
+    ["/", 404],
+  ])("GET %s -> %i", async (path, status) => {
+    expect((await call(path)).status).toBe(status);
+  });
+
+  it("rejects bad Quick-Parent / Quick-Keep headers and wrong methods", async () => {
+    const id = newId();
+    expect((await put(id, newToken(), { parent: "head" })).status).toBe(400);
+    expect((await put(id, newToken(), { keep: "yes" })).status).toBe(400);
+    expect((await call(`/v1/n/${id}`, { method: "POST" })).status).toBe(405);
+    expect((await call(`/v1/n/${id}`, { method: "DELETE" })).status).toBe(405);
+    expect((await call(`/v1/n/${id}/list`, { method: "PUT" })).status).toBe(405);
+    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+  });
+});
+
+describe("CORS", () => {
+  it("answers the app origin, including preflight", async () => {
+    const id = newId();
+    const pre = await call(`/v1/n/${id}`, { method: "OPTIONS" });
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get("Access-Control-Allow-Origin")).toBe("https://ihormuliar.github.io");
+    expect(pre.headers.get("Access-Control-Allow-Methods")).toBe("GET, PUT");
+    expect(pre.headers.get("Access-Control-Allow-Headers")).toContain("Quick-Parent");
+    const res = await put(id, newToken());
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://ihormuliar.github.io");
+    expect(res.headers.get("Access-Control-Expose-Headers")).toBe("Quick-Key");
+  });
+
+  it("refuses other origins with 403 and no CORS headers, and they cannot write", async () => {
+    const id = newId();
+    for (const origin of ["https://evil.example", "https://ihormuliar.github.io.evil.example", "http://ihormuliar.github.io", "null", "http://localhost:5173"]) {
+      const res = await put(id, newToken(), { origin });
+      expect(res.status).toBe(403);
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
+      expect((await call(`/v1/n/${id}`, { origin, method: "OPTIONS" })).status).toBe(403);
+    }
+    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+  });
+
+  it("allows http://localhost:* only when DEV=1", async () => {
+    const dev = testEnv({ DEV: "1" });
+    const ok = await call(`/v1/n/${newId()}/list`, { origin: "http://localhost:5173", e: dev });
+    expect(ok.headers.get("Access-Control-Allow-Origin")).toBe("http://localhost:5173");
+    expect((await call(`/v1/n/${newId()}/list`, { origin: "http://localhost", e: dev })).status).toBe(200);
+    expect((await call(`/v1/n/${newId()}/list`, { origin: "http://localhost.evil.example", e: dev })).status).toBe(403);
+    expect((await call(`/v1/n/${newId()}/list`, { origin: "https://localhost:5173", e: dev })).status).toBe(403);
+  });
+
+  it("serves /look to a plain browser navigation (no Origin header)", async () => {
+    const id = newId();
+    await put(id, newToken());
+    const look = await call(`/v1/n/${id}/look`, { origin: null });
+    expect(look.status).toBe(200);
+    expect(look.headers.get("Access-Control-Allow-Origin")).toBeNull();
+  });
+});
+
+describe("rate limits (real Rate Limiting bindings from wrangler.toml)", () => {
+  it("allows 30 PUTs per minute per id, then 429 without storing", async () => {
+    const e = testEnv({ PUT_LIMIT: env.PUT_LIMIT });
+    const id = newId();
+    const token = newToken();
+    for (let i = 0; i < 30; i++) expect((await put(id, token, { e })).status).toBe(201);
+    expect((await put(id, token, { e })).status).toBe(429);
+    expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toHaveLength(30);
+    expect((await put(newId(), token, { e })).status).toBe(201); // other ids unaffected
+  });
+
+  it("allows 120 requests per minute per IP, then 429", async () => {
+    const e = testEnv({ IP_LIMIT: env.IP_LIMIT });
+    const headers = { "CF-Connecting-IP": "203.0.113.9" };
+    const id = newId();
+    for (let i = 0; i < 120; i++) expect((await call(`/v1/n/${id}`, { e, headers })).status).toBe(404);
+    expect((await call(`/v1/n/${id}`, { e, headers })).status).toBe(429);
+    expect((await call(`/v1/n/${id}`, { e, headers: { "CF-Connecting-IP": "203.0.113.10" } })).status).toBe(404);
+  });
+});
+
+it("logs nothing", async () => {
+  const spies = ["log", "info", "warn", "error", "debug"].map((m) => vi.spyOn(console, m));
+  const id = newId();
+  const token = newToken();
+  await put(id, token);
+  await put(id, newToken());
+  await put(id, token, { body: new Uint8Array(3) });
+  await call(`/v1/n/${id}/look`);
+  await call(`/v1/n/${id}/list`, { e: { ...testEnv(), BUCKET: null } }); // forced 500
+  for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+});
