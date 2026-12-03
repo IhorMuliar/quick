@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { call, DAY, listKeys, newId, newToken, put, seedAuth, seedVersion, T0 } from "./helpers.js";
+import { call, DAY, envelope, listKeys, newId, newToken, put, seedAuth, seedVersion, T0, testEnv, wrapBucket } from "./helpers.js";
 
 async function r2Keys(prefix) {
   const keys = [];
@@ -65,16 +65,105 @@ describe("pruning after a PUT", () => {
     expect(kept).toHaveLength(101);
   });
 
-  it("never prunes the head, even when 100 newer pins exist", async () => {
+  it("never prunes the head or anything newer than it, even when 100 newer pins exist", async () => {
     const id = newId();
     const token = newToken();
+    const older = [];
+    for (let i = 0; i < 150; i++) older.push(await seedVersion(id, T0 - 600 * DAY - i * 1000));
+    await seedAuth(id, token);
     const { key: head } = await (await put(id, token, { now: T0 - 500 * DAY })).json();
-    for (let i = 0; i < 150; i++) await seedVersion(id, T0 - 400 * DAY - i * 1000);
+    // Unpinned versions newer than the head exist only while their PUT is still
+    // moving the pointer; any of them may be about to become the head.
+    const newer = [];
+    for (let i = 0; i < 150; i++) newer.push(await seedVersion(id, T0 - 400 * DAY - i * 1000));
     for (let i = 0; i < 120; i++) await put(id, token, { keep: "1", now: T0 + i });
     const kept = await listKeys(id);
     expect(kept).toContain(head);
-    expect(kept).toHaveLength(1 + 100 + 120); // head is older than the newest 100 unpinned
-    expect((await call(`/v1/n/${id}`)).headers.get("Quick-Key")).toBe(head);
+    for (const k of newer) expect(kept).toContain(k);
+    for (const k of older) expect(kept).not.toContain(k); // older than the head and past the newest 100
+    expect(kept).toHaveLength(150 + 1 + 120);
+    const res = await call(`/v1/n/${id}`);
+    expect(res.headers.get("Quick-Key")).toBe(head);
+  });
+
+  it("deletes nothing while the id has no head pointer", async () => {
+    const id = newId();
+    const token = newToken();
+    await seedAuth(id, token);
+    for (let i = 1; i <= 150; i++) await seedVersion(id, T0 - i * 1000);
+    expect((await put(id, token, { keep: "1", now: T0 })).status).toBe(201); // a pin does not create the pointer
+    expect(await listKeys(id)).toHaveLength(151);
+  });
+
+  it("a delayed PUT whose version was pruned meanwhile stores it again and points the head at a live copy", async () => {
+    const id = newId();
+    const token = newToken();
+    const { key: base } = await (await put(id, token, { now: T0 - 1000 })).json();
+
+    // PUT A stores its version, then stalls before moving the head pointer.
+    let stored, release;
+    const storedP = new Promise((r) => (stored = r));
+    const gate = new Promise((r) => (release = r));
+    let stalled = false;
+    const bucket = wrapBucket({
+      put: async (k, ...rest) => {
+        const r = await env.BUCKET.put(k, ...rest);
+        if (k.startsWith(`n/${id}/v/`) && !stalled) {
+          stalled = true;
+          stored(k.slice(`n/${id}/v/`.length));
+          await gate;
+        }
+        return r;
+      },
+    });
+    const body = envelope(16384, 99);
+    const a = put(id, token, { parent: base, body, now: T0, e: testEnv({ BUCKET: bucket }) });
+    const first = await storedP;
+
+    // Meanwhile 120 newer writes land; each prunes, and A's version falls out of the newest 100.
+    let last;
+    for (let i = 1; i <= 120; i++) last = (await (await put(id, token, { now: T0 + i })).json()).key;
+    expect(await listKeys(id)).not.toContain(first);
+
+    release();
+    const res = await a;
+    expect(res.status).toBe(201);
+    const out = await res.json();
+    expect(out).toEqual({ key: out.key, prevHead: last, conflict: true });
+    expect(out.key).not.toBe(first);
+    expect(out.key < last).toBe(true); // stored again, newer than the head it replaced
+
+    const head = await call(`/v1/n/${id}`);
+    expect(head.status).toBe(200);
+    expect(head.headers.get("Quick-Key")).toBe(out.key);
+    expect(new Uint8Array(await head.arrayBuffer())).toEqual(body);
+    expect((await (await call(`/v1/n/${id}/list`)).json()).head).toBe(out.key);
+  });
+
+  it("the head pointer never names a missing version, under waves of parallel writes", async () => {
+    const id = newId();
+    const token = newToken();
+    await put(id, token, { now: T0 - 1000 });
+    // Writers that pause a random while between storing their version and
+    // moving the pointer, so stores, pointer moves and prunes interleave.
+    const jittery = testEnv({
+      BUCKET: wrapBucket({
+        put: async (k, ...rest) => {
+          const r = await env.BUCKET.put(k, ...rest);
+          if (k.includes("/v/")) await new Promise((ok) => setTimeout(ok, Math.random() * 5));
+          return r;
+        },
+      }),
+    });
+    for (let wave = 0; wave < 25; wave++) {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, (_, i) => put(id, token, { now: T0 + wave * 10 + (i % 3), e: i % 2 ? jittery : undefined })),
+      );
+      expect(results.map((r) => r.status)).toEqual(Array(8).fill(201));
+      const pointer = await (await env.BUCKET.get(`n/${id}/head`)).text();
+      expect(await env.BUCKET.head(`n/${id}/v/${pointer}`)).not.toBeNull();
+    }
+    expect((await listKeys(id)).length).toBeGreaterThanOrEqual(100);
   });
 
   it("never prunes the newest, even if all history is older than 365 days", async () => {

@@ -350,7 +350,7 @@ describe("a flood from a valid token", () => {
     const id = newId();
     const token = newToken();
     const days = [];
-    for (let d = 1; d <= 3; d++) days.push((await (await put(id, token, { now: T0 - d * DAY })).json()).key);
+    for (let d = 3; d >= 1; d--) days.push((await (await put(id, token, { now: T0 - d * DAY })).json()).key);
     const { key: pin } = await (await put(id, token, { keep: "1", now: T0 - 1000 })).json();
     for (let i = 0; i < 150; i++) await put(id, token, { now: T0 + i });
     const kept = await listKeys(id);

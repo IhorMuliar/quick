@@ -158,18 +158,24 @@ async function put(request, env, id, ip, now, reply) {
 
   // A pin is a side copy: stored and never pruned, but it never becomes the head.
   const pinned = keepHeader === "1";
-  const key = makeKey(now, pinned);
-  let head = await readHead(env, id);
-  const written = await env.BUCKET.put(`n/${id}/v/${key}`, body, { onlyIf: { etagDoesNotMatch: "*" } });
-  if (!written) return reply("Version name collision, retry\n", 503);
-
-  let prevHead;
-  if (!pinned) {
-    // Move the head pointer atomically: the put succeeds only if nobody moved it
-    // since we read it. On a lost race, re-read and go again; the version is
-    // already stored, so retrying only decides what it reports as prevHead.
+  let key, prevHead;
+  const store = async (k) => Boolean(await env.BUCKET.put(`n/${id}/v/${k}`, body, { onlyIf: { etagDoesNotMatch: "*" } }));
+  if (pinned) {
+    key = makeKey(now, true);
+    if (!(await store(key))) return reply("Version name collision, retry\n", 503);
+  } else {
+    // The head pointer only ever moves to a strictly newer name, and pruning
+    // deletes only names older than the head it read, so nothing pruning may
+    // delete can ever become the head (see prune). Move it by conditional put:
+    // it succeeds only if nobody moved it since we read it. On a lost race,
+    // re-read; if the head is now newer than our version (we were delayed),
+    // store the body again under a name newer than that head and go again.
     for (let i = 0; i < HEAD_TRIES && prevHead === undefined; i++) {
-      if (i) head = await readHead(env, id);
+      const head = await readHead(env, id);
+      if (key === undefined || !isNewer(key, head.key)) {
+        key = makeKey(Math.max(now, keyTime(head.key) + 1), false);
+        if (!(await store(key))) return reply("Version name collision, retry\n", 503);
+      }
       if (await env.BUCKET.put(`n/${id}/head`, key, { onlyIf: head.onlyIf })) prevHead = head.key;
     }
     if (prevHead === undefined) return reply("Busy, retry\n", 503);
@@ -193,6 +199,14 @@ async function readHead(env, id) {
   const key = (await listVersions(env, id)).find((v) => !v.keep)?.key ?? null;
   return { key, onlyIf: { etagDoesNotMatch: "*" } };
 }
+
+// Version names sort newest first, so "a is newer than b" is a < b. Every
+// name is newer than no head (null) or a malformed one.
+const isNewer = (a, b) => !KEY_RE.test(b ?? "") || a < b;
+const keyTime = (key) => {
+  const m = KEY_RE.exec(key ?? "");
+  return m ? MAX_MS - Number(m[1]) : -Infinity;
+};
 
 // <9999999999999 - serverMs>-<16 hex random>[-k]: newest sorts first, names are unique.
 function makeKey(now, keep) {
@@ -236,24 +250,35 @@ async function readCapped(request) {
 // ---- Pruning: the only code that deletes anything. ----
 // Runs only after a successful PUT, for that id only. Keeps:
 //   - every pinned (-k) version, forever,
-//   - the head and the version just written,
+//   - the head and every version newer than it (writes about to become the head),
+//   - the version just written,
 //   - the newest 100 unpinned versions,
 //   - the newest unpinned version of each UTC day within the last 365 days.
-// Skipped entirely while any version is dated later than now.
-// Never touches n/<id>/auth, n/<id>/head or any name that does not match KEY_RE.
+// Skipped entirely while any version is dated later than now, and while the id
+// has no head pointer. Never touches n/<id>/auth, n/<id>/head or any name that
+// does not match KEY_RE.
+//
+// Why the head can never point at a deleted version: the pointer only moves to
+// strictly newer names (see put), so from the moment it is read here it is this
+// head or newer. Everything deleted is older than this head, so none of it can
+// be the head then or become it later.
 async function prune(env, id, now, justWritten) {
+  const pointer = await env.BUCKET.get(`n/${id}/head`);
+  if (!pointer) return;
+  const head = await pointer.text();
+  if (!KEY_RE.test(head)) return;
   const all = await listVersions(env, id);
   if (all.some((v) => v.at > now)) return;
   const plain = all.filter((v) => !v.keep);
   const keep = new Set(plain.slice(0, KEEP_NEWEST).map((v) => v.key));
-  keep.add(justWritten).add((await readHead(env, id)).key);
+  keep.add(justWritten);
   const days = new Set();
   for (const v of plain) {
     const day = Math.floor(v.at / DAY_MS);
     if (now - v.at <= KEEP_DAYS * DAY_MS && !days.has(day)) keep.add(v.key);
     days.add(day);
   }
-  const doomed = plain.filter((v) => !keep.has(v.key)).map((v) => `n/${id}/v/${v.key}`);
+  const doomed = plain.filter((v) => isNewer(head, v.key) && !keep.has(v.key)).map((v) => `n/${id}/v/${v.key}`);
   for (let i = 0; i < doomed.length; i += 1000) await env.BUCKET.delete(doomed.slice(i, i + 1000));
 }
 
