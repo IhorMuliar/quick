@@ -279,7 +279,9 @@ $("setup").addEventListener("submit", (e) => {
   e.preventDefault();
   const form = e.currentTarget, pw = form.password.value;
   const problem = passwordProblem(pw);
-  if (problem === "short") return formError(form, `Пароль слишком короткий. ${PICK}`);
+  if (problem === "short") return formError(form, `Пароль слишком короткий: нужно не меньше 20 знаков. ${PICK}`);
+  if (problem === "word") return formError(form, `В пароле есть слово, которое подбирают первым (например, «пароль», «qwerty», «1234»). ${PICK}`);
+  if (problem === "pattern") return formError(form, `В пароле есть повтор или ряд подряд (например, «аааа», «abcd», «4321», «qwert»). ${PICK}`);
   if (problem) return formError(form, `Этот пароль слишком простой: его легко подобрать. ${PICK}`);
   if (pw !== form.confirm.value) return formError(form, "Пароли не совпадают. Введите один и тот же пароль два раза.");
   join(form, { password: pw, create: true });

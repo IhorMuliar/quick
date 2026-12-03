@@ -3,7 +3,7 @@
 
 export const SALT = "quick.ihormuliar.github.io/v1";
 export const ITERATIONS = 1_000_000;
-export const MIN_PASSWORD = 16;
+export const MIN_PASSWORD = 20;
 export const MIN_DISTINCT = 10;
 export const MIN_BITS = 70;
 const VERSION = 1;
@@ -18,13 +18,22 @@ const hkdf = (info) => ({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0)
 
 // Why a new password is too weak, or null. The salt is a constant and the id
 // is public, so the password alone protects the backup (storage-design §2).
-// Needs 16+ characters, 10+ different ones, and a rough strength estimate of
-// 70+ bits: each character counts log2(size of its alphabet), except repeats
-// and steps like "abc" or "123". iOS's suggested passwords pass easily.
+// Returns "short", "word" (a common word or keyboard name is in it),
+// "pattern" (long repeats, runs like "abcd"/"4321", keyboard rows) or "weak".
+// iOS's suggested strong password (three groups of six letters and digits)
+// is accepted as it is: it is random, ~71 bits. Anything she types herself
+// needs 20+ characters, 10+ different ones, none of those patterns, and a
+// rough estimate of 70+ bits: each character counts log2(size of its
+// alphabet), except steps like "ab" or "21".
 export function passwordProblem(password) {
   const chars = [...password];
   if (chars.length < MIN_PASSWORD) return "short";
+  // iOS's format: random syllables may repeat letters, so only a typed-in
+  // imitation like "aaaaaa-aaaaaa-Aaaaa1" is refused.
+  if (isAppleSuggested(password)) return new Set(chars).size < 6 || /(.)\1{3}/i.test(password) ? "weak" : null;
   if (new Set(chars).size < MIN_DISTINCT) return "weak";
+  if (hasCommonWord(password)) return "word";
+  if (hasPattern(password)) return "pattern";
   const pools = [[/[a-z]/, 26], [/[A-Z]/, 26], [/[0-9]/, 10], [/[ -~]/, 33]];
   let pool = 0;
   for (const [re, size] of pools) if (chars.some((c) => re.test(c))) pool += size;
@@ -35,6 +44,53 @@ export function passwordProblem(password) {
     if (Math.abs(step) > 1) counted++;
   }
   return counted * Math.log2(pool) >= MIN_BITS ? null : "weak";
+}
+
+// "xumgo3-tekxeb-Mizpyb": three groups of six, one capital, one digit.
+export function isAppleSuggested(password) {
+  return /^[a-zA-Z0-9]{6}-[a-zA-Z0-9]{6}-[a-zA-Z0-9]{6}$/.test(password)
+    && password.replace(/[^A-Z]/g, "").length === 1 && password.replace(/[^0-9]/g, "").length === 1;
+}
+
+// Tried first by anyone guessing: kept short on purpose. Latin-layout
+// spellings of Russian words ("gfhjkm" = «пароль») are included.
+const COMMON = [
+  "password", "passwort", "parol", "пароль", "парол", "gfhjkm", "qwerty", "qwertz", "azerty", "йцукен", "фывап",
+  "asdf", "zxcv", "1q2w3e", "1qaz", "1234", "4321", "0000", "1111", "1212", "6969", "admin", "login", "letmein",
+  "welcome", "iloveyou", "love", "monkey", "dragon", "sunshine", "princess", "master", "secret", "football",
+  "iphone", "apple", "quick", "привет", "ghbdtn", "любовь", "секрет", "логин", "админ",
+];
+// Leet spellings count too: "p@ssw0rd" is "password".
+const LEET = { "0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "!": "i" };
+
+function hasCommonWord(password) {
+  const lower = password.toLowerCase();
+  const letters = [...lower].map((c) => LEET[c] ?? c).filter((c) => /\p{L}/u.test(c)).join("");
+  return COMMON.some((w) => lower.includes(w) || letters.includes(w));
+}
+
+const ROWS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm", "йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю"];
+
+function hasPattern(password) {
+  const s = password.toLowerCase();
+  // The same character 4 times, a short chunk 3 times, 4+ characters twice in
+  // a row, or a third of the password (6+ characters) twice anywhere.
+  if (/(.)\1{3}/u.test(s) || /(.{2,6})\1{2}/u.test(s) || /(.{4,})\1/u.test(s)) return true;
+  const third = Math.max(6, Math.ceil([...s].length / 3));
+  if (new RegExp(`(.{${third},}).*\\1`, "u").test(s)) return true;
+  // 4 characters in a row going up or down by one: "abcd", "4321", "абвг".
+  const cp = [...s].map((c) => c.codePointAt(0));
+  for (let i = 3; i < cp.length; i++) {
+    const d = cp[i] - cp[i - 1];
+    if (Math.abs(d) === 1 && cp[i - 1] - cp[i - 2] === d && cp[i - 2] - cp[i - 3] === d) return true;
+  }
+  // 5 neighbouring keys of one keyboard row, either way.
+  for (const row of ROWS) {
+    for (const r of [row, [...row].reverse().join("")]) {
+      for (let i = 0; i + 5 <= r.length; i++) if (s.includes(r.slice(i, i + 5))) return true;
+    }
+  }
+  return false;
 }
 
 // password -> { encKey (non-extractable AES-GCM key), id (32 hex), writeToken (64 hex) }.

@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pbkdf2Sync, hkdfSync, createCipheriv, createHash } from "node:crypto";
-import { deriveKeys, seal, open, pad, passwordProblem, SALT, ITERATIONS, MIN_PASSWORD } from "../crypto.js";
+import { deriveKeys, seal, open, pad, passwordProblem, isAppleSuggested, SALT, ITERATIONS, MIN_PASSWORD } from "../crypto.js";
+import { randomInt } from "node:crypto";
 import { testKeys } from "./helpers.js";
 
 const PW = "xumgo3-tekxeb-Mizpyb";
@@ -19,7 +20,6 @@ const VECTOR = {
 test("test vector: constants are frozen", () => {
   assert.equal(SALT, "quick.ihormuliar.github.io/v1");
   assert.equal(ITERATIONS, 1_000_000);
-  assert.equal(MIN_PASSWORD, 16);
 });
 
 test("test vector: WebCrypto keys and envelope match the frozen values and an independent node:crypto derivation", async () => {
@@ -122,9 +122,55 @@ test("password strength: iOS's suggested passwords pass", () => {
 });
 
 test("password strength: short, repeated or sequential passwords are refused", () => {
+  assert.equal(MIN_PASSWORD, 20);
   assert.equal(passwordProblem("xumgo3-tekxeb"), "short");
-  for (const pw of ["aaaaaaaaaaaaaaaa", "аааааааааааааааааааа", "Aa1!Aa1!Aa1!Aa1!", "abcdefghijklmnopqr",
-    "1234567890123456", "0987612345abcdef", "zyxwvutsrqponmlkji"]) {
+  assert.equal(passwordProblem("MyPassword123456!"), "short"); // 17 characters
+  for (const pw of ["aaaaaaaaaaaaaaaaaaaa", "аааааааааааааааааааа", "Aa1!Aa1!Aa1!Aa1!Aa1!", "aaaaaa-aaaaaa-Aaaaa1"]) {
     assert.equal(passwordProblem(pw), "weak", pw);
   }
+});
+
+test("password strength: typed passwords with common words are refused, in any case or leet", () => {
+  for (const pw of ["MyPassword123456!xyz9", "Kx7 PASSWORD vt9 lmq#z", "p@ssw0rd-is-very-long-ok", "мой пароль от заметки, длинный",
+    "Qwerty!Zmxn-Lake-Fern-9", "йцукен и ещё что-то такое", "Bright7-1234-Garden-Owl", "gfhjkm-ochen-dlinnyi-9"]) {
+    assert.equal(passwordProblem(pw), "word", pw);
+  }
+});
+
+test("password strength: repeats, runs and keyboard rows are refused", () => {
+  for (const pw of ["Lantern-zzzz-Harbor-Fig", "river-xyxyxy-stone-Lamp9", "Wolf9-Moth8-Wolf9-Moth8", "Garden-abcd-Violet-Hm9",
+    "Garden-9876-Violet-Hm#", "зелёный абвг дом у реки", "Garden-asdfg-Violet-H9", "Garden-poiuy-Violet-H9", "зелёный фывап дом и сад"]) {
+    assert.ok(["pattern", "word"].includes(passwordProblem(pw)), pw);
+  }
+  assert.equal(passwordProblem("Garden-abcd-Violet-Hm9"), "pattern");
+  assert.equal(passwordProblem("Garden-poiuy-Violet-H9"), "pattern");
+});
+
+test("password strength: a long passphrase of her own passes", () => {
+  for (const pw of ["Lantern harbor violet 9 meadow", "Зимний лес молчит под снегом", "Xk9#mQ2vL7pR4tW8zN3bY6"]) {
+    assert.equal(passwordProblem(pw), null, pw);
+  }
+});
+
+// iOS: three groups of six syllable letters, one capital and one digit.
+function applePassword() {
+  const C = "bcdfghjkmnpqrstvwxz", V = "aeiouy", pick = (s) => s[randomInt(s.length)];
+  const g = [0, 1, 2].map(() => [...(pick(C) + pick(V) + pick(C) + pick(C) + pick(V) + pick(C))]);
+  g[randomInt(3)][randomInt(2) ? 5 : 0] = String(randomInt(10));
+  for (;;) {
+    const [a, b] = [randomInt(3), randomInt(6)];
+    if (/[a-z]/.test(g[a][b])) { g[a][b] = g[a][b].toUpperCase(); break; }
+  }
+  return g.map((x) => x.join("")).join("-");
+}
+
+test("password strength: random 20-character iOS suggested passwords always pass", () => {
+  for (let i = 0; i < 20_000; i++) {
+    const pw = applePassword();
+    assert.equal(pw.length, 20);
+    assert.ok(isAppleSuggested(pw), pw);
+    assert.equal(passwordProblem(pw), null, pw);
+  }
+  // Even an unlucky one with repeated syllables.
+  assert.equal(passwordProblem("2iqWiq-qipwiq-xiqwiq"), null);
 });
