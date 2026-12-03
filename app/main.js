@@ -111,7 +111,7 @@ function requestSave() {
 async function saveTyping() {
   localStorage.setItem("quick.scroll", String(Math.round(sheet.scrollTop)));
   if (!editable) return true;
-  const ok = await saves.settle(text.value, shown).catch(() => false);
+  const ok = await saves.settle(() => text.value, shown).catch(() => false);
   if (!ok && !notes.saveFailed) { notes.saveFailed = true; renderQuiet(); }
   return ok;
 }
@@ -177,18 +177,25 @@ quietAction.addEventListener("click", () => { restoreFrom = "frame"; show("resto
 quiet.addEventListener("click", () => { if (quiet.dataset.history) openHistory(); });
 
 // The versions page: from the conflict line, or by holding the top arrow.
-// Never while the newest typing is only on screen: the save must have
-// committed first, else she stays here and the grey line says so.
+// Never while the newest typing is only on screen: the editor is read-only
+// while she leaves, and everything on screen must have committed, also what
+// reached it during the upload; else she stays, the editor is writable
+// again and the grey line says so.
 let leaving = false;
 async function openHistory() {
   if (leaving) return;
   leaving = true;
+  text.readOnly = true;
+  let go = false;
   try {
     if (!(await saveTyping())) return;
     if (editable) await sync?.flush().catch(() => {});
+    go = await saveTyping(); // the screen again, after the upload
   } finally {
     leaving = false;
+    if (!go) text.readOnly = !editable;
   }
+  if (!go) return;
   releaseEditorLock();
   location.href = "history.html";
 }

@@ -81,12 +81,20 @@ test("the editor goes to history.html only from openHistory, after the save has 
   const src = read("main.js");
   assert.equal(src.match(/location\.href\s*=/g).length, 1);
   const body = /async function openHistory\(\) \{([\s\S]*?)\n\}/.exec(src)[1];
+  const lock = body.indexOf("text.readOnly = true;");
   const gate = body.indexOf("if (!(await saveTyping())) return;");
+  const flush = body.indexOf("await sync?.flush()");
+  const again = body.indexOf("go = await saveTyping();");
+  assert.ok(lock > 0 && lock < gate, "no typing while she leaves");
   assert.ok(gate > 0, "openHistory must stop when the save did not commit");
-  assert.ok(body.indexOf('location.href = "history.html"') > gate);
-  assert.ok(body.indexOf("releaseEditorLock()") > gate, "the lock is kept until it is safe to leave");
-  // saveTyping reports SaveQueue.settle(), which resolves only after the commit (store.test.js).
-  assert.match(src, /async function saveTyping\(\) \{[\s\S]*?await saves\.settle\(text\.value, shown\)/);
+  assert.ok(again > flush && flush > gate, "what reached the screen during the upload is committed too");
+  assert.match(body, /if \(!go\) text\.readOnly = !editable;/, "staying makes the editor writable again");
+  assert.ok(body.indexOf("if (!go) return;") > again);
+  assert.ok(body.indexOf('location.href = "history.html"') > body.indexOf("if (!go) return;"));
+  assert.ok(body.indexOf("releaseEditorLock()") > again, "the lock is kept until it is safe to leave");
+  // saveTyping reports SaveQueue.settle(), which reads the screen again after
+  // each commit and resolves only after it (store.test.js).
+  assert.match(src, /async function saveTyping\(\) \{[\s\S]*?await saves\.settle\(\(\) => text\.value, shown\)/);
 });
 
 test("setup and restore forms use the autofill fields iOS expects", () => {

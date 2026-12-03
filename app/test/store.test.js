@@ -319,6 +319,56 @@ test("leaving for history waits for the commit of typing that is still being sav
   assert.equal((await new Store({ idb }).load()).text, "абв");
 });
 
+// A save that waits until `gate()` lets it go; `fail` makes the next one reject.
+function slowSaves(store) {
+  const realSave = store.save.bind(store);
+  const ctl = { waiting: [], fail: false, gate: () => new Promise((r) => ctl.waiting.push(r)) };
+  store.save = async (t) => {
+    await ctl.gate();
+    if (ctl.fail) throw Object.assign(new Error("full"), { name: "QuotaExceededError" });
+    return realSave(t);
+  };
+  ctl.release = async () => { while (ctl.waiting.length) ctl.waiting.shift()(); await settle(); };
+  return ctl;
+}
+
+test("leaving for history: typing during the save is saved too; if that save fails, she stays", async () => {
+  const { store, idb } = await withNote("а");
+  const saves = new SaveQueue(store);
+  const ctl = slowSaves(store);
+  let screen = "аб";
+  let left = null;
+  const leaving = saves.settle(() => screen, "а").then((ok) => { left = ok; });
+  await settle();
+  screen = "абв";                   // typed while "аб" was being committed
+  ctl.fail = false;
+  await ctl.release();              // "аб" commits
+  assert.equal(left, null, "must not leave while newer typing is only on screen");
+  ctl.fail = true;
+  await ctl.release();              // "абв" fails
+  await leaving;
+  assert.equal(left, false);
+  assert.equal(saves.failed, true);
+  assert.equal((await new Store({ idb }).load()).text, "аб");
+});
+
+test("leaving for history: typing during the save is committed before she may go", async () => {
+  const { store, idb } = await withNote("а");
+  const saves = new SaveQueue(store);
+  const ctl = slowSaves(store);
+  let screen = "аб";
+  let left = null;
+  const leaving = saves.settle(() => screen, "а").then((ok) => { left = ok; });
+  await settle();
+  screen = "абв";
+  await ctl.release();
+  assert.equal(left, null);
+  await ctl.release();
+  await leaving;
+  assert.equal(left, true);
+  assert.equal((await new Store({ idb }).load()).text, "абв");
+});
+
 test("leaving with only the text the app showed (nothing typed) writes nothing and may go", async () => {
   const { store, idb } = await withNote("показано");
   const before = await dump(idb);

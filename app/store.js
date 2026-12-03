@@ -403,15 +403,24 @@ export class SaveQueue {
     }
   }
 
-  // Before leaving the editor for another page: save `text` (what is on
-  // screen) and wait for the commit. `shown` is the text the app itself put
-  // there (already stored, or a recovered copy the launch check writes back),
-  // so it needs no save. True only if nothing on screen exists only there;
-  // false means stay on the editor.
-  async settle(text, shown) {
-    if ((text !== this.store.baseline && text !== shown) || this.failed || this.want !== null) await this.request(text);
-    else await this.running;
-    return !this.failed && this.want === null && (text === this.store.baseline || text === shown);
+  // Before leaving the editor for another page: save what is on screen and
+  // wait for the commit. `read()` returns the text on screen now (a plain
+  // string is read once); `shown` is the text the app itself put there
+  // (already stored, or a recovered copy the launch check writes back), so
+  // it needs no save. Typing that reached the screen while a save was
+  // committing is saved too. True only if, after the last commit, the text
+  // on screen still is what is stored (or `shown`); false means stay.
+  async settle(read, shown) {
+    if (typeof read !== "function") { const t = read; read = () => t; }
+    for (let i = 0; i < 3; i++) {
+      const text = read();
+      const stored = () => text === this.store.baseline || text === shown;
+      if (!stored() || this.failed || this.want !== null) await this.request(text);
+      else await this.running;
+      if (this.failed || this.want !== null) return false;
+      if (read() === text && stored()) return true;
+    }
+    return false; // still changing: stay
   }
 }
 
