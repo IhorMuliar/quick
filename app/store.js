@@ -24,11 +24,6 @@ const blank = (t) => !t || t.trim() === "";
 // turned into 0: it stays unknown unless the other one is known.
 const known = (x) => typeof x === "number" && Number.isFinite(x);
 const later = (a, b) => (known(a) && known(b) ? Math.max(a, b) : known(a) ? a : known(b) ? b : null);
-// `syncedAt` is the greatest savedAt this phone has synced (the order floor);
-// `syncedTextAt` is the savedAt sealed with `syncedText` itself, or null if
-// unknown. A pin of `syncedText` is sealed with the latter only: the floor
-// may come from another text, and would rank the pin above newer heads.
-const own = (x) => (known(x) ? x : null);
 const kindRange = (kind) => IDBKeyRange.bound([kind, -Infinity], [kind, Infinity]);
 const dayOf = (ms) => new Date(ms).toDateString(); // local calendar day
 
@@ -217,7 +212,7 @@ export class Store {
     const meta = tx.objectStore("meta");
     const sync = await req(meta.get("sync"));
     meta.put({ ...sync, lastServerKey: serverKey, syncedText: text, syncedAt: later(sync?.syncedAt, savedAt),
-      syncedTextAt: own(savedAt), dirty: false, lastOkAt: now }, "sync");
+      dirty: false, lastOkAt: now }, "sync");
     await done(tx);
     this.baseline = text;
   }
@@ -250,7 +245,7 @@ export class Store {
   // (settleLookup). Returns { text, conflict }.
   async connect(key, remote, { lookupPending = false } = {}) {
     const r = await this.#write(["note", "versions", "meta"], async (tx) => {
-      const sync = { lastServerKey: null, syncedText: "", syncedAt: null, syncedTextAt: null, dirty: false, lastOkAt: this.now(),
+      const sync = { lastServerKey: null, syncedText: "", syncedAt: null, dirty: false, lastOkAt: this.now(),
         pendingConflicts: [], lookupPending };
       const r = await this.#take(tx, sync, remote, true);
       tx.objectStore("meta").put(key, "key");
@@ -290,8 +285,7 @@ export class Store {
     let text = local, conflict = false;
     sync.dirty ||= !blank(local);
     if (remote) {
-      Object.assign(sync, { lastServerKey: remote.key, syncedText: remote.text, syncedAt: own(remote.savedAt),
-        syncedTextAt: own(remote.savedAt), dirty: false });
+      Object.assign(sync, { lastServerKey: remote.key, syncedText: remote.text, syncedAt: remote.savedAt ?? null, dirty: false });
       if (mayTake && blank(local) && !blank(remote.text)) {
         tx.objectStore("note").put({ text: remote.text, savedAt: now }, "current");
         text = remote.text;
@@ -351,12 +345,9 @@ export class Store {
     await done(tx);
   }
 
-  // After an upload of `text` as `serverKey` (sealed with `savedAt`), or a
-  // head found to hold `text` already (its own savedAt, possibly unknown):
-  // still dirty if she typed since. `syncedTextAt` is `text`'s own savedAt;
-  // with none given, it is kept only if the text did not change.
-  // `conflict` ({ key, uploaded }): the other head the Worker reported,
-  // queued until its text is kept here.
+  // After an upload of `text` as `serverKey` (sealed with `savedAt`): still
+  // dirty if she typed since. `conflict` ({ key, uploaded }): the other head
+  // the Worker reported, queued until its text is kept here.
   async markSynced(text, serverKey, savedAt, conflict) {
     const tx = this.#tx(["note", "meta"]);
     const cur = await req(tx.objectStore("note").get("current"));
@@ -364,9 +355,8 @@ export class Store {
     const sync = await req(meta.get("sync"));
     const queue = pendingConflicts(sync);
     if (conflict && !queue.some((c) => c.key === conflict.key)) queue.push(conflict);
-    const textAt = known(savedAt) ? savedAt : text === sync?.syncedText ? own(sync?.syncedTextAt) : null;
     meta.put({ ...sync, lastServerKey: serverKey, syncedText: text, syncedAt: later(sync?.syncedAt, savedAt),
-      syncedTextAt: textAt, dirty: (cur?.text ?? "") !== text, lastOkAt: this.now(), pendingConflict: null, pendingConflicts: queue }, "sync");
+      dirty: (cur?.text ?? "") !== text, lastOkAt: this.now(), pendingConflict: null, pendingConflicts: queue }, "sync");
     await done(tx);
   }
 
