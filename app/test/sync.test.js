@@ -1176,3 +1176,29 @@ test("a blank note that never took a pins-only copy is not uploaded over it", as
   await p.sync.flush();
   assert.equal(w.puts().length, before);
 });
+
+test("restored from an undated pin: a later head never replaces her text, it is kept as a conflict", async () => {
+  assert.equal(isNewer(1, { lastServerKey: null, syncedText: "из закреплённой копии", syncedAt: null }), false);
+  assert.equal(isNewer(1, { lastServerKey: null, syncedText: "", syncedAt: null }), true);
+  for (const other of ["", "другой текст с другого телефона"]) {
+    const pwd = "an undated pin, then a head!";
+    const clock = new Clock(), w = mockWorker(clock);
+    const k = await testKeys(pwd);
+    const text = "закреплённый текст без даты";
+    await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text, savedAt: undefined, keep: true });
+    const { store, idb } = await loadedStore(freshIdb(), clock);
+    await connect({ password: pwd, store, baseUrl: BASE, fetch: w.fetch, device: "d", iterations: 1000 });
+    const p = await phone(w, clock, { idb, password: pwd, sync: await store.getMeta("sync") });
+    await p.sync.check();
+    assert.equal((await p.store.current()).text, text);
+    assert.equal((await p.store.getMeta("sync")).syncedAt, null);
+    clock.t += MIN;
+    await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text: other, savedAt: clock.now() });
+    await p.sync.check();
+    assert.equal((await p.store.current()).text, text, JSON.stringify(other));
+    assert.deepEqual(p.remote, [], "the note was never replaced");
+    assert.deepEqual(await kept(p.store, "remote"), []);
+    if (other) assert.deepEqual(await kept(p.store, "conflict"), [other]);
+    assert.ok(p.notices.includes("conflict"));
+  }
+});

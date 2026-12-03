@@ -27,12 +27,13 @@ export const keyTime = (key) => 9_999_999_999_999 - Number(key.slice(0, 13));
 // Is a sealed payload strictly newer than what this phone last synced? Decided
 // by the savedAt inside the ciphertext, which the server cannot change.
 // A known syncedAt decides (also after a restore from a version that was not
-// the head, which leaves no lastServerKey). Never synced: anything is.
-// Synced without a known savedAt: nothing is.
+// the head, which leaves no lastServerKey). Never synced (no head key and no
+// synced text): anything is. Synced without a known savedAt (also a text
+// restored from an undated pin): nothing is, so fail closed, a conflict.
 export function isNewer(savedAt, sync) {
   if (typeof savedAt !== "number") return false;
   if (typeof sync.syncedAt === "number") return savedAt > sync.syncedAt;
-  return !sync.lastServerKey;
+  return !sync.lastServerKey && blank(sync.syncedText);
 }
 
 // A found copy as the store takes it. Only the head's key may become
