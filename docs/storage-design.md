@@ -5,8 +5,8 @@ Rule zero: **never destroy unaccounted bytes.**
 ## 1. Local storage (IndexedDB `quick`)
 
 - `note`: `current` = `{text, savedAt}`.
-- `versions`: `{at, kind, text}`. Kinds: `before`, `outside`, `version`, `daily`, `remote`, `conflict`.
-- `meta`: `key` = `{encKey (non-extractable CryptoKey), id, writeToken, device}`; `sync` = `{lastServerKey, syncedText, syncedAt, dirty, lastOkAt, pendingConflict}`.
+- `versions`: `{at, kind, text}`. Kinds: `before`, `outside`, `version`, `daily`, `remote`, `conflict`, `recovery`.
+- `meta`: `key` = `{encKey (non-extractable CryptoKey), id, writeToken, device}`; `sync` = `{lastServerKey, syncedText, syncedAt, dirty, lastOkAt, pendingConflicts, lookupPending}`.
 
 Each save is **one transaction**, so any failed copy (or any exception) aborts the overwrite. Transactions that write `note` ask for `durability: "strict"`.
 1. `current` differs from this context's baseline (the text it last read or wrote): copy it as `outside`.
@@ -17,10 +17,10 @@ Each save is **one transaction**, so any failed copy (or any exception) aborts t
 
 **Rules:**
 - **Load before write.** The editor stays read-only until loaded. A failed open shows «Не удалось открыть заметку» and writes nothing. Only a successful read of `undefined` means empty.
-- **Wipe guard.** `current` missing but `versions`/`meta` present: show the newest version and never write blank. Nothing is uploaded while `current` is missing; the launch check first writes it back (only if still missing) from the backup's head unless that is older than the last sync, else `syncedText`, else the newest version.
-- **Saving.** Save on every `input`, serialized. Flush on hidden/`pagehide` saves only typing, never text that was merely shown. Opening never writes; nothing replaces unsaved typing. A failed save keeps the text on screen, shows the grey line «Не удалось сохранить заметку…» and retries on the next input, flush and every 5 s.
+- **Wipe guard.** `current` missing but `versions`/`meta` present: show the newest version and never write blank. Nothing is uploaded while `current` is missing; the launch check first writes it back (only if still missing), fail-closed: the backup's head only if its sealed `savedAt` and `syncedAt` are both numbers and the head's is not smaller; else `syncedText`, else the newest version, and only then the head. In the same transaction every candidate not chosen is kept: the head as `conflict`, `syncedText` and a prunable newest version as `recovery`.
+- **Saving.** Save on every `input`, serialized. Flush on hidden/`pagehide` saves only typing, never text that was merely shown. Opening never writes; nothing replaces unsaved typing. A failed save keeps the text on screen, shows the grey line «Не удалось сохранить заметку…» and retries on the next input, flush and every 5 s. Leaving for history.html first saves what is on screen and waits for the commit; if that fails, the editor stays.
 - **Pruning** is the only delete. It runs right after a new `version`/`daily` is written and is skipped while any is future-dated. Per kind it keeps the newest 100/30, and of those only as many as fit 4 million characters, but always the newest 5. Other kinds are never pruned.
-- **Setup and restore** write `key`, `sync` and (if a copy was found) `current` in one transaction: a blank note takes the copy's text, a non-blank one stays and the copy's text is kept as `conflict`.
+- **Setup and restore** write `key`, `sync` and (if a copy was found) `current` in one transaction: a blank note takes the copy's text, a non-blank one stays and the copy's text is kept as `conflict`. A lookup completed later (§4) commits the same way, with `lookupPending` cleared.
 - **One editor per storage.** Use `navigator.locks` with `ifAvailable`. Without the lock, the note is read-only.
 - **Safari tab:** only «Добавьте на экран „Домой“». A second icon is a second device.
 - **`persist()`** is called each launch while `persisted()` is false, and the result is shown on `#status`.
@@ -36,7 +36,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 **Salt:** a per-app constant is forced, because a new phone knows only the password. So `id` lets anyone who sees it guess offline: **secrecy rests on password strength alone.** iOS's suggested password has ~71 bits, out of reach at 10⁶ rounds per guess.
 
-**Setup form:** a `username` field (prefilled «Quick») and two `new-password` fields. Reject anything under 16 characters, with fewer than 10 different characters, or under ~70 bits by a rough estimate (each character counts log₂ of its alphabet, except repeats and ±1 steps like `abc`, `123`). iOS's suggested passwords pass. A test vector freezes the constants; the salt string is only a label and keeps its old host name.
+**Setup form:** a `username` field (prefilled «Quick») and two `new-password` fields. iOS's suggested password (three groups of six letters and digits, one capital, one digit) passes as it is. One she types herself needs 20+ characters and 10+ different ones, and is refused if it contains a common word (a short list incl. `password`, `пароль`, `qwerty`, `йцукен`, `1234`, also in leet or Latin-layout spelling), long repeats, 4 characters stepping by ±1 (`abcd`, `4321`), 5 neighbouring keys of a keyboard row, or under ~70 bits by a rough estimate (each character counts log₂ of its alphabet, except ±1 steps). Each refusal has its own plain Russian line. A test vector freezes the constants; the salt string is only a label and keeps its old host name.
 
 **On the phone:** only `meta.key` is kept, never the password. If it is lost, backup pauses until she re-enters the password; editing continues.
 
@@ -77,10 +77,10 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 - **Order lives in the ciphertext.** Each payload's `savedAt` = max(now, `syncedAt` + 1). The server's keys and order are only shown, never trusted.
 - **Big deletion** (blank or under half of the last synced text, or of the head being replaced): pin the previous text first (`Quick-Keep: 1`, no parent, never the head), then the normal PUT with the original `Quick-Parent`.
-- **`conflict: true`** is never dropped: `prevHead` is remembered in `sync.pendingConflict`, fetched and kept as `conflict` (pinned too if ours cut it down), and retried at each check until done. Then «Есть другая версия, она сохранена. Нажмите, чтобы посмотреть.», which opens history.
+- **`conflict: true`** is never dropped: `prevHead` joins the queue `sync.pendingConflicts` together with the length (and blankness) of the text that replaced it, so the pin decision survives a relaunch. Each entry is fetched and kept as `conflict` (pinned, with its own sealed `savedAt`, if ours cut it down) and retried at each check; only the key whose text is kept here (or is gone) leaves the queue. Then «Есть другая версия, она сохранена. Нажмите, чтобы посмотреть.», which opens history.
 - **413 or 400** is permanent (a body over 8 MiB is not even sent): no retries until the text changes, and at once the grey line «Заметка слишком большая для копии в интернете. На телефоне всё сохранено.»
 
-**At launch**, show the local text at once, then fetch the head:
+**At launch**, show the local text at once, then fetch the head. A GET marked `Quick-Fallback: 1` served a version that is not the head: it counts as no head and is never a parent or `lastServerKey`.
 - `current` missing: the wipe recovery in §1, then this check again.
 - Head = `lastServerKey`: upload if dirty.
 - Head's sealed `savedAt` strictly newer than `syncedAt` (or never synced), local unchanged, nothing typed yet: fast-forward, keeping the local text as `remote`.
@@ -89,11 +89,12 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 **Setup and restore** both derive the keys and look the id up first:
 - Found: restore it (§1, one transaction), even from the setup form. Unreadable: «Копию найти удалось, а прочитать — нет. Ничего не изменено.»
 - 404 on restore: «Пароль не подошёл…» and «Начать заново, с новым паролем», which leads to the setup form and its confirm field. Restore never creates.
-- 404 on setup: a new chain. Offline setup also starts one; the first check then restores an existing copy before anything is uploaded.
+- Found means the newest sealed text: the client reads `/list` and decrypts the head plus the newest 5 unpinned and 5 pinned versions, and takes the greatest sealed `savedAt` (ties: the head, then unpinned), so a replayed old head is not restored. The others stay in the copy, on history.html. No head but versions (or only pins): restored from those.
+- No versions on setup: a new chain. A lookup that fails (offline, server error) is not "no copy": setup keeps the key with `lookupPending`, she can type and every save lands, but no PUT is sent until a check completes the lookup; a copy found then is taken as above, and only "no versions" starts the chain.
 
 **Offline:** everything local works, but launching offline needs a tiny public `sw.js` caching the app's files; its cache name is a hash of them. After 3 days without a backup, a notice appears.
 
-**`history.html` (required):** opened by holding the top arrow for a second, or by tapping the conflict line. Lists versions on the phone and in the copy (head, pins). Restoring **appends**, never replaces: on the phone it is a normal save that always keeps the current text as a version, then a normal upload; with only the copy (Safari), the old head is pinned before a big cut and the new text goes on top with the head as parent.
+**`history.html` (required):** opened by holding the top arrow for a second, or by tapping the conflict line. Lists versions on the phone and in the copy (head, pins). Restoring **appends**, never replaces: on the phone it is a normal save that always keeps the current text as a version, then a normal upload; with only the copy (Safari), the old head is pinned before a big cut and the new text goes on top with the head as parent (none after a `Quick-Fallback` GET).
 
 ## 5. Passwords
 
@@ -124,7 +125,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 - Local: read-only until load; failed open writes nothing; every copy kind; aborted copy keeps `current`; prune limits; wipe guard; opening writes nothing; typing never replaced; lock.
 - Crypto: test vector; tamper/AAD/wrong password fail; padding; Russian round-trip.
 - Worker: no overwrite, auth (timing-safe), prune, pins never head or pruned, conflict flag under parallel PUTs, a delayed PUT never leaves the head on a pruned version, a pins-only chain is found, 413, each 429 limit (a lost claim costs the id nothing), flood retention, CORS, `/look`.
-- Sync: debounce, hide flush, offline retry, every launch branch including rollback, 404 never creates, `Quick-Keep`, key loss.
+- Sync: debounce, hide flush, offline retry, every launch branch including rollback, 404 never creates, `Quick-Keep`, key loss; a failed save blocks leaving for history; two unread conflicts both kept and pinned after a relaunch; fail-closed wipe recovery; no PUT before a setup lookup completes; restore by greatest sealed `savedAt`, from versions without a head, never trusting a `Quick-Fallback` key.
 - A mutation run as in Note.
 
 **Real iPhone:** `persist()`; kill mid-typing; reboot; password save and autofill under the CSP; CryptoKey after relaunch; upload on app switch and lock; offline launch; delete and re-add the icon, then restore; Safari tab; second icon; PBKDF2 under 3 s; iCloud restore.
@@ -133,10 +134,11 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 - **Lost typing:** whatever came after the last upload, on icon deletion, phone loss or a WebKit wipe.
 - **No background backup; the phone copy is plaintext.**
-- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation.
+- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation. The checks only stop obvious passwords: a passphrase she chose herself (or one typed in iOS's format) can still fall to a determined guesser with good word lists. iOS's suggested password is the safe choice, and the setup form says so.
 - **Metadata is visible** (§3).
 - **Forgotten password plus lost phone** loses the backup.
 - **No merge:** devices keep each other's text as versions.
 - **Pruning:** text typed and deleted within 5 minutes is not kept, and local history is capped by size (§1).
 - **Over-size note:** sealed JSON over 4 MiB pads past 8 MiB and is not backed up (§4); no chunking, her notes are short.
+- **A 413/400 refusal is remembered only until relaunch:** a relaunch tries the same text once more (and is refused again) before the grey line returns.
 - **Ordering trusts each device's clock** (`savedAt`): a device whose clock is behind causes a conflict, never a loss.

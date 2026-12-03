@@ -15,9 +15,9 @@ Screens from the local check: `design/screens/`.
 | `app/` | |
 |---|---|
 | `index.html`, `app.css`, `main.js` | The sheet, the two arrows, setup and restore forms. UI wiring only. |
-| `store.js` | The note in IndexedDB: save rules, versions, pruning (the only delete, by count and size), wipe guard, one-transaction setup/restore commit, editor lock. |
+| `store.js` | The note in IndexedDB: save rules, versions, pruning (the only delete, by count and size), wipe guard, one-transaction setup/restore commit, the conflict queue, the editor's save queue (leaving for history waits for the commit), editor lock. |
 | `crypto.js` | PBKDF2 → HKDF keys, AES-GCM envelope with padding, password strength. The only thing that leaves the phone is `seal()`'s output. |
-| `sync.js` | Upload timing, launch check (fast-forward only on a newer sealed `savedAt`, else conflict), wipe recovery, pins, setup/restore lookup. |
+| `sync.js` | Upload timing, launch check (fast-forward only on a newer sealed `savedAt`, else conflict), fail-closed wipe recovery, pins, setup/restore lookup (newest sealed `savedAt` wins; no upload before a lookup completed). |
 | `config.js` | `BACKUP_URL` (the one source of truth), `TOP_ARROW`, source links. |
 | `history.html`, `history.js` | Old versions (phone and backup), read-only preview, «Вернуть эту версию», and the first bytes of the copy as the server sends them. In the app: hold the top arrow for a second, or tap the conflict line. |
 | `check.html`, `check.js` | «Как проверить, что читать можете только вы». Not linked; links only to the code and its changes. |
@@ -39,11 +39,15 @@ versions}`). Covers the storage-design test plan for the client: every copy
 kind, aborted copies, pruning by count and size, strict durability, wipe guard,
 read-only until load, failed open, lock; the atomic setup/restore commit; the
 crypto test vector (checked against an independent `node:crypto` derivation),
-tamper/AAD/wrong password, padding, Russian round-trip, password strength;
+tamper/AAD/wrong password, padding, Russian round-trip, password strength
+(random iOS-style passwords pass; common words, repeats, runs and keyboard
+rows are refused); leaving for history blocked by a failed save;
 debounce, 20 s cadence, hide flush, offline back-off, every launch branch
-including rollback and a replayed old head, no blank upload after a partial
-wipe, setup over an existing copy, 404 never creates, the pin contract,
-conflicts never dropped, 413/400 stop retrying, key loss; that every request
+including rollback and a replayed old head, fail-closed wipe recovery, no
+blank upload after a partial wipe, setup over an existing copy, no PUT before
+a setup lookup completed, restore by greatest sealed `savedAt` (also without a
+head, and never trusting a `Quick-Fallback` key), 404 never creates, the pin
+contract, queued conflicts never dropped, 413/400 stop retrying, key loss; that every request
 carries only padded ciphertext; and static checks of the CSP, placeholder URL,
 cache version, service worker and icons.
 
@@ -80,12 +84,12 @@ From [storage-design.md §8](docs/storage-design.md), plus what this build adds:
 
 - **Lost typing:** whatever came after the last upload, on icon deletion, phone loss or a WebKit wipe.
 - **No background backup; the phone copy is plaintext.**
-- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation.
+- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation. The setup checks refuse only obvious passwords: a passphrase she makes up herself can still fall to a determined guess. iOS's suggested password is the safe choice.
 - **Metadata is visible:** id, times, size bucket, IP, user agent, the "big deletion" bit.
 - **Forgotten password plus lost phone** loses the backup.
 - **No merge:** devices keep each other's text as versions.
 - **Pruning:** text typed and deleted within 5 minutes is not kept. Local `version` and `daily` copies are also capped at about 4 million characters per kind (the newest 5 always stay); `before`, `outside`, `remote` and `conflict` copies are never pruned.
-- **Over-size note:** a note whose sealed JSON is over 4 MiB (about 2 million Cyrillic characters) pads past the Worker's 8 MiB limit. It is not backed up: the app does not retry and shows «Заметка слишком большая для копии в интернете» until the note is shorter. No chunking: her notes are short.
+- **Over-size note:** a note whose sealed JSON is over 4 MiB (about 2 million Cyrillic characters) pads past the Worker's 8 MiB limit. It is not backed up: the app does not retry and shows «Заметка слишком большая для копии в интернете» until the note is shorter. That refusal is remembered only until the app is relaunched, which tries once more. No chunking: her notes are short.
 - **Ordering is by the sender's clock:** a copy is taken over only if the `savedAt` sealed inside it is newer than this phone's last sync. A device whose clock is behind gets a conflict (both kept) instead of a fast-forward.
 - **Updates are trusted:** a malicious or hijacked update (Pages push, service worker) could read the phone copy; CSP cannot stop that. Changes are public, with dates.
 - **CSP uses `'self'`, not hashes**, for scripts and styles (see below). `'self'` is `https://quick.oakline.me`, which serves only this app.
