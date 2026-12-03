@@ -152,6 +152,9 @@ export class Sync {
   // uploaded until a lookup completes. A copy found then is taken like a
   // restore (a blank, untouched note takes it; otherwise it is kept as
   // `conflict`); only "no versions at all" lets this phone start the copy.
+  // Versions that cannot be read (or were all pruned since the list) still
+  // mean a copy exists: the lookup stays pending, so nothing is uploaded over
+  // it, and is tried again.
   async #lookup(inputsAtStart) {
     let found;
     try {
@@ -159,11 +162,15 @@ export class Sync {
     } catch {
       return this.#failed(() => this.check(), "recheck");
     }
-    const remote = found.found && !found.unreadable ? asRemote(found) : null;
+    if (found.found && found.unreadable) {
+      this.onNotice("unreadable");
+      return this.#later(() => this.check(), "recheck");
+    }
     try {
-      const r = await this.store.settleLookup(remote, { mayTake: this.inputs === inputsAtStart });
+      const r = await this.store.settleLookup(found.found ? asRemote(found) : null, { mayTake: this.inputs === inputsAtStart });
       if (r.took) this.onRemoteText(r.text);
       if (r.conflict) this.onNotice("conflict");
+      this.onNotice("looked-up");
     } catch {
       return this.#failed(() => this.check(), "recheck");
     }
@@ -259,10 +266,15 @@ export class Sync {
   }
 
   #failed(again, slot = "retry") {
+    this.#later(again, slot);
+    this.onNotice("failed");
+  }
+
+  // Try `again` after the next back-off step (2 s doubling to 5 min).
+  #later(again, slot) {
     this.backoff = Math.min(MAX_BACKOFF, this.backoff ? this.backoff * 2 : DEBOUNCE);
     this.clock.clearTimeout(this[slot]);
     this[slot] = this.clock.setTimeout(again, this.backoff);
-    this.onNotice("failed");
   }
 }
 

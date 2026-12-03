@@ -5,7 +5,7 @@
 // Requests to any other origin (the backup Worker) are never touched: no
 // respondWith, no caching; they go straight to the network.
 
-const CACHE = "quick-07e54eb26bd0";
+const CACHE = "quick-3b04a619d8b1";
 const FILES = [
   "./", "index.html", "app.css", "main.js", "store.js", "sync.js", "crypto.js", "config.js",
   "history.html", "history.js", "check.html", "check.js", "page.css",

@@ -17,7 +17,7 @@ const store = new Store({ idb: indexedDB });
 let editable = false;
 let sync = null;
 let shown = null; // the text last put on screen by the app (not typed)
-const notes = { saveFailed: false, locked: false, paused: false, refused: "", conflict: false, behind: 0 };
+const notes = { saveFailed: false, locked: false, paused: false, unreadable: false, refused: "", conflict: false, behind: 0 };
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 
@@ -141,6 +141,9 @@ function startSync(key) {
     },
     onNotice: (what) => {
       if (what === "conflict") notes.conflict = true;
+      // Setup's late lookup found a copy it cannot read: nothing is uploaded over it.
+      if (what === "unreadable") notes.unreadable = true;
+      if (what === "looked-up") notes.unreadable = false;
       if (what === "too-big" || what === "refused") notes.refused = what;
       if (what === "ok") notes.refused = "";
       updateBehind();
@@ -162,6 +165,7 @@ function renderQuiet() {
   if (notes.saveFailed) line = "Не удалось сохранить заметку. Текст на экране, попробую ещё раз.";
   else if (notes.locked) line = "Quick уже открыт в другом окне. Здесь можно только читать.";
   else if (notes.paused) action = "Копия на паузе: нужен пароль. Ввести пароль";
+  else if (notes.unreadable) line = "Копию в интернете найти удалось, а прочитать — нет. Ничего не изменено, на телефоне всё сохранено.";
   else if (notes.refused === "too-big") line = "Заметка слишком большая для копии в интернете. На телефоне всё сохранено.";
   else if (notes.refused) line = "Копия в интернете не принимает заметку. На телефоне всё сохранено.";
   else if (notes.conflict) { line = "Есть другая версия, она сохранена. Нажмите, чтобы посмотреть."; toHistory = true; }

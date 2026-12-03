@@ -1019,3 +1019,25 @@ test("isNewer: a known syncedAt decides even without lastServerKey", () => {
   assert.equal(isNewer(5, { lastServerKey: null, syncedAt: 6 }), false);
   assert.equal(isNewer(7, { lastServerKey: null, syncedAt: 6 }), true);
 });
+
+test("setup's late lookup finds versions it cannot read: still a copy, nothing is uploaded over it", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const old = await phone(w, clock, { text: "записи с прошлого телефона" });
+  await old.sync.upload();
+  w.bytes(old.keys.id, w.head(old.keys.id))[40] ^= 1;    // the only version cannot be read
+  const puts = w.puts().length;
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  w.state.offline = true;
+  await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "new", create: true, iterations: 1000 });
+  w.state.offline = false;
+  const p = await phone(w, clock, { idb, sync: await store.getMeta("sync") });
+  await typeAndSave(p, "набрано без связи");
+  await p.sync.check();
+  await p.sync.flush();
+  await clock.advance(10 * MIN);
+  assert.equal(w.puts().length, puts, "no PUT over a copy that exists");
+  assert.equal((await p.store.getMeta("sync")).lookupPending, true);
+  assert.ok(p.notices.includes("unreadable"));
+  assert.ok(w.log.filter((q) => q.url.endsWith("/list")).length >= 3, "the lookup is tried again");
+  assert.equal((await p.store.current()).text, "набрано без связи");
+});
