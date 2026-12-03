@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { call, envelope, listKeys, newId, newToken, put, seedAuth, seedVersion, T0, testEnv } from "./helpers.js";
+import { call, DAY, envelope, listKeys, newId, newToken, put, seedAuth, seedVersion, T0, testEnv } from "./helpers.js";
 
 describe("write and read", () => {
   it("round-trips the exact bytes through head, /v/:key, /list and /look", async () => {
@@ -152,6 +152,27 @@ describe("auth", () => {
     expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toHaveLength(1);
   });
 
+  it("compares 32-byte digests with crypto.subtle.timingSafeEqual", async () => {
+    const id = newId();
+    const token = newToken();
+    await put(id, token);
+    const spy = vi.spyOn(crypto.subtle, "timingSafeEqual");
+    try {
+      expect((await put(id, newToken())).status).toBe(403);
+      expect((await put(id, token)).status).toBe(201);
+      expect(spy).toHaveBeenCalledTimes(2);
+      for (const [a, b] of spy.mock.calls) expect([a.byteLength, b.byteLength]).toEqual([32, 32]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("treats a malformed stored hash as a mismatch, not an error", async () => {
+    const id = newId();
+    await env.BUCKET.put(`n/${id}/auth`, "not a hash");
+    expect((await put(id, newToken())).status).toBe(403);
+  });
+
   it("refuses to claim an id that has versions but no auth object", async () => {
     const id = newId();
     await seedVersion(id, T0 - 1000);
@@ -252,23 +273,55 @@ describe("CORS", () => {
 });
 
 describe("rate limits (real Rate Limiting bindings from wrangler.toml)", () => {
-  it("allows 30 PUTs per minute per id, then 429 without storing", async () => {
-    const e = testEnv({ PUT_LIMIT: env.PUT_LIMIT });
+  const real = () => testEnv({ PUT_LIMIT: env.PUT_LIMIT, AUTH_FAIL_LIMIT: env.AUTH_FAIL_LIMIT });
+  const from = (ip) => ({ "CF-Connecting-IP": ip });
+
+  it("allows 40 authenticated PUTs per minute per id, then 429 without storing", async () => {
+    const e = real();
     const id = newId();
     const token = newToken();
-    for (let i = 0; i < 30; i++) expect((await put(id, token, { e })).status).toBe(201);
+    for (let i = 0; i < 40; i++) expect((await put(id, token, { e })).status).toBe(201);
     expect((await put(id, token, { e })).status).toBe(429);
-    expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toHaveLength(30);
+    expect(await listKeys(id)).toHaveLength(40);
     expect((await put(newId(), token, { e })).status).toBe(201); // other ids unaffected
+  });
+
+  it("counts failed auth per IP, so wrong-token junk never uses up the id's write allowance", async () => {
+    const e = real();
+    const id = newId();
+    const token = newToken();
+    expect((await put(id, token, { e, headers: from("198.51.100.1") })).status).toBe(201);
+    const junk = [];
+    for (let i = 0; i < 60; i++) junk.push((await put(id, newToken(), { e, headers: from("198.51.100.66") })).status);
+    expect(junk.slice(0, 10)).toEqual(Array(10).fill(403));
+    expect(junk.slice(10)).toEqual(Array(50).fill(429));
+    expect((await put(id, undefined, { e, headers: from("198.51.100.66") })).status).toBe(429); // 401s count too
+    // Her saves still have the full allowance (39 left after the first).
+    for (let i = 0; i < 39; i++) expect((await put(id, token, { e, headers: from("198.51.100.1") })).status).toBe(201);
+    expect(await listKeys(id)).toHaveLength(40);
   });
 
   it("allows 120 requests per minute per IP, then 429", async () => {
     const e = testEnv({ IP_LIMIT: env.IP_LIMIT });
-    const headers = { "CF-Connecting-IP": "203.0.113.9" };
+    const headers = from("203.0.113.9");
     const id = newId();
     for (let i = 0; i < 120; i++) expect((await call(`/v1/n/${id}`, { e, headers })).status).toBe(404);
     expect((await call(`/v1/n/${id}`, { e, headers })).status).toBe(429);
-    expect((await call(`/v1/n/${id}`, { e, headers: { "CF-Connecting-IP": "203.0.113.10" } })).status).toBe(404);
+    expect((await call(`/v1/n/${id}`, { e, headers: from("203.0.113.10") })).status).toBe(404);
+  });
+});
+
+describe("a flood from a valid token", () => {
+  it("cannot remove pins or earlier days' copies", async () => {
+    const id = newId();
+    const token = newToken();
+    const days = [];
+    for (let d = 1; d <= 3; d++) days.push((await (await put(id, token, { now: T0 - d * DAY })).json()).key);
+    const { key: pin } = await (await put(id, token, { keep: "1", now: T0 - 1000 })).json();
+    for (let i = 0; i < 150; i++) await put(id, token, { now: T0 + i });
+    const kept = await listKeys(id);
+    for (const k of [...days, pin]) expect(kept).toContain(k);
+    expect(kept).toHaveLength(100 + 3 + 1);
   });
 });
 

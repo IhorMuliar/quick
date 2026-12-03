@@ -43,7 +43,7 @@ export async function handle(request, env, now) {
     if (!ID_RE.test(id)) return reply("Bad id\n", 400);
     if (key !== undefined && !KEY_RE.test(key)) return reply("Bad version key\n", 400);
 
-    if (request.method === "PUT" && !view && key === undefined) return await put(request, env, id, now, reply);
+    if (request.method === "PUT" && !view && key === undefined) return await put(request, env, id, ip, now, reply);
     if (request.method !== "GET") return reply("Method not allowed\n", 405);
     if (view === "list") {
       const [head, versions] = await Promise.all([readHead(env, id), listVersions(env, id)]);
@@ -119,20 +119,25 @@ async function listVersions(env, id, limit = Infinity) {
 
 // ---- Writes: every PUT creates a new object; nothing is ever overwritten. ----
 
-async function put(request, env, id, now, reply) {
-  const token = TOKEN_RE.exec(request.headers.get("Authorization") ?? "");
-  if (!token) return reply("Missing or malformed write token\n", 401);
+async function put(request, env, id, ip, now, reply) {
   const parent = request.headers.get("Quick-Parent") ?? "";
   if (parent !== "" && !KEY_RE.test(parent)) return reply("Bad Quick-Parent\n", 400);
   const keepHeader = request.headers.get("Quick-Keep");
   if (keepHeader !== null && keepHeader !== "1") return reply("Bad Quick-Keep\n", 400);
-  if (!(await env.PUT_LIMIT.limit({ key: id })).success) return reply("Too many requests\n", 429);
+
+  // Failed auth is counted per IP, never against the id's write allowance,
+  // so junk with a wrong token cannot block real saves.
+  const refuse = async (text, status) =>
+    (await env.AUTH_FAIL_LIMIT.limit({ key: ip })).success ? reply(text, status) : reply("Too many requests\n", 429);
+  const token = TOKEN_RE.exec(request.headers.get("Authorization") ?? "");
+  if (!token) return await refuse("Missing or malformed write token\n", 401);
 
   // The server stores only SHA-256(writeToken), never the token itself.
   const authKey = `n/${id}/auth`;
-  const tokenHash = await sha256Hex(hexToBytes(token[1]));
+  const digest = await sha256(hexToBytes(token[1]));
   const stored = await env.BUCKET.get(authKey);
-  if (stored && (await stored.text()) !== tokenHash) return reply("Wrong write token\n", 403);
+  if (stored && !sameDigest(await stored.text(), digest)) return await refuse("Wrong write token\n", 403);
+  if (!(await env.PUT_LIMIT.limit({ key: id })).success) return reply("Too many requests\n", 429);
 
   const body = await readCapped(request);
   if (!body) return reply("Body over 8 MiB\n", 413);
@@ -142,9 +147,9 @@ async function put(request, env, id, now, reply) {
     // First write claims the id. Never claim an id that already has versions:
     // a missing auth object there means something is wrong, not a fresh start.
     if ((await listVersions(env, id, 1)).length) return reply("Id has versions but no auth\n", 409);
-    await env.BUCKET.put(authKey, tokenHash, { onlyIf: { etagDoesNotMatch: "*" } });
+    await env.BUCKET.put(authKey, toHex(digest), { onlyIf: { etagDoesNotMatch: "*" } });
     const winner = await env.BUCKET.get(authKey);
-    if (!winner || (await winner.text()) !== tokenHash) return reply("Wrong write token\n", 403);
+    if (!winner || !sameDigest(await winner.text(), digest)) return await refuse("Wrong write token\n", 403);
   }
 
   // A pin is a side copy: stored and never pruned, but it never becomes the head.
@@ -187,7 +192,7 @@ async function readHead(env, id) {
 
 // <9999999999999 - serverMs>-<16 hex random>[-k]: newest sorts first, names are unique.
 function makeKey(now, keep) {
-  const random = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const random = toHex(crypto.getRandomValues(new Uint8Array(8)));
   return `${String(MAX_MS - now).padStart(13, "0")}-${random}${keep ? "-k" : ""}`;
 }
 
@@ -254,9 +259,15 @@ function hexToBytes(hex) {
   return Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16));
 }
 
-async function sha256Hex(bytes) {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
+async function sha256(bytes) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+const toHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+// Stored hash (hex) vs a fresh 32-byte digest, compared in constant time.
+function sameDigest(storedHex, digest) {
+  return /^[0-9a-f]{64}$/.test(storedHex) && crypto.subtle.timingSafeEqual(hexToBytes(storedHex), digest);
 }
 
 function base64(bytes) {
