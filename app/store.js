@@ -314,6 +314,51 @@ export class Store {
   }
 }
 
+// The editor's saves, one at a time; only the newest text waits its turn.
+// A failed save leaves `failed` set until a later one lands; the text stays
+// on screen and the caller retries.
+export class SaveQueue {
+  constructor(store, { onSaved = () => {}, onFailed = () => {} } = {}) {
+    Object.assign(this, { store, onSaved, onFailed });
+    this.want = null;
+    this.running = null;
+    this.failed = false;
+  }
+
+  request(text) {
+    this.want = text;
+    this.running ??= this.#run().finally(() => { this.running = null; });
+    return this.running;
+  }
+
+  async #run() {
+    while (this.want !== null) {
+      const t = this.want;
+      this.want = null;
+      try {
+        await this.store.save(t); // resolves only after the transaction committed
+      } catch (e) {
+        this.failed = true;
+        this.onFailed(e);
+        return;
+      }
+      this.failed = false;
+      this.onSaved(t);
+    }
+  }
+
+  // Before leaving the editor for another page: save `text` (what is on
+  // screen) and wait for the commit. `shown` is the text the app itself put
+  // there (already stored, or a recovered copy the launch check writes back),
+  // so it needs no save. True only if nothing on screen exists only there;
+  // false means stay on the editor.
+  async settle(text, shown) {
+    if ((text !== this.store.baseline && text !== shown) || this.failed || this.want !== null) await this.request(text);
+    else await this.running;
+    return !this.failed && this.want === null && (text === this.store.baseline || text === shown);
+  }
+}
+
 // One editor per storage. Resolves true while this context holds the lock,
 // which it keeps until releaseEditorLock() or until the page goes away.
 let releaseLock = () => {};

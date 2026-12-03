@@ -77,6 +77,18 @@ test("the editor is read-only in the markup until the note has loaded", () => {
   assert.match(read("index.html"), /<textarea id="text" readonly/);
 });
 
+test("the editor goes to history.html only from openHistory, after the save has committed", () => {
+  const src = read("main.js");
+  assert.equal(src.match(/location\.href\s*=/g).length, 1);
+  const body = /async function openHistory\(\) \{([\s\S]*?)\n\}/.exec(src)[1];
+  const gate = body.indexOf("if (!(await saveTyping())) return;");
+  assert.ok(gate > 0, "openHistory must stop when the save did not commit");
+  assert.ok(body.indexOf('location.href = "history.html"') > gate);
+  assert.ok(body.indexOf("releaseEditorLock()") > gate, "the lock is kept until it is safe to leave");
+  // saveTyping reports SaveQueue.settle(), which resolves only after the commit (store.test.js).
+  assert.match(src, /async function saveTyping\(\) \{[\s\S]*?await saves\.settle\(text\.value, shown\)/);
+});
+
 test("setup and restore forms use the autofill fields iOS expects", () => {
   const html = read("index.html");
   assert.equal(html.match(/autocomplete="new-password"/g).length, 2);

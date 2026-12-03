@@ -2,7 +2,7 @@
 // Storage rules live in store.js, backup in sync.js; this file only wires them up.
 
 import { BACKUP_URL, TOP_ARROW } from "./config.js";
-import { Store, acquireEditorLock, releaseEditorLock } from "./store.js";
+import { Store, SaveQueue, acquireEditorLock, releaseEditorLock } from "./store.js";
 import { Sync, connect, behindDays, launchMode } from "./sync.js";
 import { passwordProblem } from "./crypto.js";
 
@@ -84,41 +84,41 @@ text.addEventListener("input", () => {
   requestSave();
 });
 
-// Saves are serialized; only the newest text waits its turn.
-let want = null, saving = null, saveRetry = 0;
+// Saves are serialized; only the newest text waits its turn (store.js SaveQueue).
+let saveRetry = 0;
+const saves = new SaveQueue(store, {
+  onSaved: () => {
+    if (notes.saveFailed) { notes.saveFailed = false; renderQuiet(); }
+    sync?.changed();
+  },
+  onFailed: () => {
+    // The text stays on screen; the next input, flush or this timer tries again.
+    notes.saveFailed = true;
+    renderQuiet();
+    clearTimeout(saveRetry);
+    saveRetry = setTimeout(() => { if (notes.saveFailed) requestSave(); }, 5_000);
+  },
+});
 function requestSave() {
   if (!editable) return Promise.resolve();
-  want = text.value;
-  saving ??= runSaves().finally(() => { saving = null; });
-  return saving;
+  return saves.request(text.value);
 }
-async function runSaves() {
-  while (want !== null) {
-    const t = want;
-    want = null;
-    try {
-      await store.save(t);
-      if (notes.saveFailed) { notes.saveFailed = false; renderQuiet(); }
-      sync?.changed();
-    } catch {
-      // The text stays on screen; the next input, flush or this timer tries again.
-      notes.saveFailed = true;
-      renderQuiet();
-      clearTimeout(saveRetry);
-      saveRetry = setTimeout(() => { if (notes.saveFailed) requestSave(); }, 5_000);
-      return;
-    }
-  }
+
+// Saves what she typed and waits for IndexedDB to commit it. Only typing is
+// saved: a recovered note that is merely shown is written back by the launch
+// check, from the newest copy there is. False if the text on screen is not
+// stored (the grey line then says so).
+async function saveTyping() {
+  localStorage.setItem("quick.scroll", String(Math.round(sheet.scrollTop)));
+  if (!editable) return true;
+  const ok = await saves.settle(text.value, shown).catch(() => false);
+  if (!ok && !notes.saveFailed) { notes.saveFailed = true; renderQuiet(); }
+  return ok;
 }
 
 async function flush() {
-  localStorage.setItem("quick.scroll", String(Math.round(sheet.scrollTop)));
-  if (!editable) return;
-  // Only typing is saved here: a recovered note that is merely shown is
-  // written back by the launch check, from the newest copy there is.
-  if ((text.value !== store.baseline && text.value !== shown) || notes.saveFailed) await requestSave();
-  else await saving;
-  await sync?.flush();
+  await saveTyping();
+  if (editable) await sync?.flush();
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) flush();
@@ -136,7 +136,7 @@ function startSync(key) {
   sync = new Sync({
     store, keys: key, baseUrl: BACKUP_URL, fetch: (...a) => fetch(...a), clock,
     onRemoteText: async (remote) => {
-      if (text.value === shown && !saving) setText(remote);
+      if (text.value === shown && !saves.running) setText(remote);
       else { await store.addVersion("conflict", remote); notes.conflict = true; renderQuiet(); }
     },
     onNotice: (what) => {
@@ -177,8 +177,18 @@ quietAction.addEventListener("click", () => { restoreFrom = "frame"; show("resto
 quiet.addEventListener("click", () => { if (quiet.dataset.history) openHistory(); });
 
 // The versions page: from the conflict line, or by holding the top arrow.
+// Never while the newest typing is only on screen: the save must have
+// committed first, else she stays here and the grey line says so.
+let leaving = false;
 async function openHistory() {
-  await flush().catch(() => {});
+  if (leaving) return;
+  leaving = true;
+  try {
+    if (!(await saveTyping())) return;
+    if (editable) await sync?.flush().catch(() => {});
+  } finally {
+    leaving = false;
+  }
   releaseEditorLock();
   location.href = "history.html";
 }

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { IDBObjectStore } from "fake-indexeddb";
-import { Store, acquireEditorLock, releaseEditorLock, openDB, req, SIZE_BUDGET, KEEP_ALWAYS } from "../store.js";
+import { Store, SaveQueue, acquireEditorLock, releaseEditorLock, openDB, req, SIZE_BUDGET, KEEP_ALWAYS } from "../store.js";
 import { freshIdb, loadedStore, dump, Clock, MIN, fakeLocks, settle } from "./helpers.js";
 
 const kinds = async (store) => (await store.listVersions()).map((v) => v.kind).sort();
@@ -272,6 +272,55 @@ test("settleConflict keeps the other text and clears the reminder together", asy
   await store.settleConflict("чужое");
   assert.equal((await ofKind(store, "conflict"))[0].text, "чужое");
   assert.equal((await store.getMeta("sync")).pendingConflict, null);
+});
+
+// ---------- leaving the editor ----------
+
+test("leaving for history: a failed save (quota) blocks it, and the text on screen is kept and retried", async () => {
+  const { store, idb } = await withNote("сохранено раньше");
+  const failures = [];
+  const saves = new SaveQueue(store, { onFailed: (e) => failures.push(e.name) });
+  const quota = () => { throw Object.assign(new Error("full"), { name: "QuotaExceededError" }); };
+  const realSave = store.save.bind(store);
+  store.save = quota;
+  await saves.request("сохранено раньше и новое");          // typing whose save failed
+  assert.equal(saves.failed, true);
+  // Holding the top arrow now: the save is tried again and fails again, so stay.
+  assert.equal(await saves.settle("сохранено раньше и новое", "сохранено раньше"), false);
+  assert.deepEqual(failures, ["QuotaExceededError", "QuotaExceededError"]);
+  assert.equal((await new Store({ idb }).load()).text, "сохранено раньше");
+  // Space is back: leaving saves first, and only says yes once it is committed.
+  store.save = realSave;
+  assert.equal(await saves.settle("сохранено раньше и новое", "сохранено раньше"), true);
+  assert.equal(saves.failed, false);
+  assert.equal((await new Store({ idb }).load()).text, "сохранено раньше и новое");
+});
+
+test("leaving for history waits for the commit of typing that is still being saved", async () => {
+  const { store, idb } = await withNote("а");
+  const saves = new SaveQueue(store);
+  let release;
+  const realSave = store.save.bind(store);
+  store.save = async (t) => { await new Promise((r) => { release = r; }); return realSave(t); };
+  saves.request("аб");
+  let left = null;
+  const leaving = saves.settle("абв", "а").then((ok) => { left = ok; });
+  await settle();
+  assert.equal(left, null, "must not leave before IndexedDB has committed");
+  release();
+  await settle();
+  release?.();
+  await leaving;
+  assert.equal(left, true);
+  assert.equal((await new Store({ idb }).load()).text, "абв");
+});
+
+test("leaving with only the text the app showed (nothing typed) writes nothing and may go", async () => {
+  const { store, idb } = await withNote("показано");
+  const before = await dump(idb);
+  const saves = new SaveQueue(store);
+  assert.equal(await saves.settle("показано", "показано"), true);
+  assert.equal(await dump(idb), before);
 });
 
 // ---------- pruning ----------
