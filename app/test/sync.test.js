@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Sync, findBackup, connect, restoreToCopy, listBackup, behindDays, launchMode, keyTime, isNewer,
+import { Sync, findBackup, connect, restoreToCopy, listBackup, putText, behindDays, launchMode, keyTime, isNewer,
   DEBOUNCE, MAX_WAIT, MAX_BACKOFF, NOTICE_AFTER } from "../sync.js";
 import { open, seal } from "../crypto.js";
 import { Store } from "../store.js";
@@ -453,6 +453,65 @@ test("partial wipe with the server empty: rebuilt from the last synced text, whi
   await p.sync.check();
   assert.equal((await p.store.current()).text, "мои записи");
   assert.equal(await decryptPut(p.keys, w.puts().at(-1)), "мои записи");
+});
+
+// Another device (same password) puts `text` on top, sealed with any savedAt.
+async function otherDevicePuts(w, keys, text, savedAt) {
+  return putText({ keys, base: `${BASE}/v1/n/${keys.id}`, fetch: w.fetch, text, savedAt, parent: w.head(keys.id) });
+}
+const kept = async (store, kind) => (await store.listVersions()).filter((v) => v.kind === kind).map((v) => v.text).sort();
+
+test("partial wipe, fail-closed: a head whose sealed savedAt is not a number is not taken, but kept", async () => {
+  for (const savedAt of ["99999999999999", undefined, null, Number.NaN.toString()]) {
+    const clock = new Clock(), w = mockWorker(clock);
+    const p = await wiped(w, clock, "мои записи");
+    clock.t += MIN;
+    await otherDevicePuts(w, p.keys, "текст без даты", savedAt);
+    await p.sync.check();
+    assert.equal((await p.store.current()).text, "мои записи", String(savedAt));
+    assert.deepEqual(await kept(p.store, "conflict"), ["текст без даты"], "kept once, not twice");
+  }
+});
+
+test("partial wipe, fail-closed: without a numeric syncedAt even a newer head is kept aside, not taken", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const idb = freshIdb();
+  const first = await phone(w, clock, { text: "мои записи", idb });
+  await first.sync.upload();
+  await deleteCurrent(idb);
+  const { syncedAt, ...rest } = await first.store.getMeta("sync");
+  assert.equal(typeof syncedAt, "number");
+  const p = await phone(w, clock, { idb, sync: { ...rest, syncedAt: "1" } });
+  clock.t += MIN;
+  await otherDevicePuts(w, p.keys, "новее с другого телефона", clock.now());
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "мои записи");
+  assert.deepEqual(await kept(p.store, "conflict"), ["новее с другого телефона"]);
+});
+
+test("partial wipe: a newer head is taken, and the last synced text and newest local version are kept", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await wiped(w, clock, "мои записи");
+  await p.store.addVersion("version", "локальная правка, не загруженная");
+  clock.t += MIN;
+  await otherDevicePuts(w, p.keys, "новее с другого телефона", clock.now());
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "новее с другого телефона");
+  assert.deepEqual(await kept(p.store, "recovery"), ["локальная правка, не загруженная", "мои записи"]);
+  assert.deepEqual(await kept(p.store, "conflict"), []);
+});
+
+test("partial wipe: an older (replayed) head is not taken; the last synced text is, and the head is kept", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p0 = await phone(w, clock, { text: "старое" });
+  await p0.sync.upload();
+  const old = w.head(p0.keys.id);
+  clock.t += MIN;
+  const p = await wiped(w, clock, "мои записи");
+  w.replayAsHead(p.keys.id, old);
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "мои записи");
+  assert.deepEqual(await kept(p.store, "conflict"), ["старое"]);
 });
 
 test("a backup never starts with a blank note", async () => {

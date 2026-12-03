@@ -67,6 +67,13 @@ function newestOf(versions, kind) {
   });
 }
 
+// Add a version unless the newest one of its kind is the same text (the same
+// conflict reported twice is kept once). Inside the caller's transaction.
+async function addOnce(versions, kind, text, at) {
+  if ((await newestOf(versions, kind))?.text === text) return;
+  versions.add({ at, kind, text });
+}
+
 export class Store {
   constructor({ idb, now = () => Date.now() }) {
     this.idb = idb;
@@ -195,11 +202,13 @@ export class Store {
 
   // Wipe recovery: the note record is gone. Write `text` back as the note,
   // with the sync state that goes with it, only while the note is still
-  // missing. Throws "changed" if a save got there first.
-  async recoverCurrent(text, syncPatch) {
+  // missing. `keep` ([{ kind, text }]): the candidates not chosen, kept as
+  // versions in the same transaction. Throws "changed" if a save got there first.
+  async recoverCurrent(text, syncPatch, keep = []) {
     if (blank(text)) throw new Error("blank");
-    await this.#write(["note", "meta"], async (tx) => {
+    await this.#write(["note", "versions", "meta"], async (tx) => {
       if (await req(tx.objectStore("note").get("current")) !== undefined) throw new Error("changed");
+      for (const k of keep) await addOnce(tx.objectStore("versions"), k.kind, k.text, this.now());
       tx.objectStore("note").put({ text, savedAt: this.now() }, "current");
       const meta = tx.objectStore("meta");
       meta.put({ ...(await req(meta.get("sync"))), ...syncPatch }, "sync");
@@ -240,9 +249,11 @@ export class Store {
   }
 
   // Keep a text as a version without touching the note (e.g. `conflict`).
+  // A `conflict` or `recovery` text already newest of its kind is not added twice.
   async addVersion(kind, text) {
     const tx = this.#tx(["versions"]);
-    tx.objectStore("versions").add({ at: this.now(), kind, text });
+    if (kind === "conflict" || kind === "recovery") await addOnce(tx.objectStore("versions"), kind, text, this.now());
+    else tx.objectStore("versions").add({ at: this.now(), kind, text });
     await done(tx);
   }
 
@@ -251,7 +262,7 @@ export class Store {
   // only that key off the queue, together. Other pending keys stay.
   async settleConflict(key, text) {
     const tx = this.#tx(["versions", "meta"]);
-    if (text !== undefined) tx.objectStore("versions").add({ at: this.now(), kind: "conflict", text });
+    if (text !== undefined) await addOnce(tx.objectStore("versions"), "conflict", text, this.now());
     const meta = tx.objectStore("meta");
     const sync = await req(meta.get("sync"));
     meta.put({ ...sync, pendingConflict: null,

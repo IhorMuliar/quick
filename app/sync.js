@@ -106,15 +106,29 @@ export class Sync {
   }
 
   // The note record is gone (a partial wipe) but the key is not. Nothing is
-  // uploaded until it is written back from the newest text there is: the
-  // backup's head (unless older than this phone's last sync), else the last
-  // synced text, else the newest local version. Then the usual check runs.
+  // uploaded until it is written back. Fail-closed: the backup's head is
+  // taken only if its sealed savedAt is a number at least this phone's last
+  // synced savedAt (also a number); otherwise the last synced text, else the
+  // newest local version, and only then the head. Every other candidate that
+  // differs is kept as a version in the same transaction: the head as
+  // `conflict`, the last synced text and a prunable newest version as
+  // `recovery`. Then the usual check runs.
   async #recover(sync, payload) {
-    const headText = payload && !(payload.savedAt < (sync.syncedAt ?? 0)) ? payload.text : null;
-    const text = [headText, sync.syncedText, (await this.store.listVersions())[0]?.text].find((t) => !blank(t));
+    const headText = payload?.text;
+    const fresh = typeof payload?.savedAt === "number" && typeof sync.syncedAt === "number"
+      && payload.savedAt >= sync.syncedAt;
+    const newest = (await this.store.listVersions())[0];
+    const text = [fresh ? headText : undefined, sync.syncedText, newest?.text, headText].find((t) => !blank(t));
     if (text === undefined) return; // nothing to recover, so nothing to upload
+    const keep = [];
+    const other = (kind, t) => {
+      if (!blank(t) && t !== text && !keep.some((k) => k.text === t)) keep.push({ kind, text: t });
+    };
+    other("conflict", headText);
+    other("recovery", sync.syncedText);
+    if (newest && (newest.kind === "version" || newest.kind === "daily")) other("recovery", newest.text);
     try {
-      await this.store.recoverCurrent(text);
+      await this.store.recoverCurrent(text, {}, keep);
       this.onRemoteText(text);
     } catch (e) {
       if (e.message !== "changed") return this.#failed(() => this.check(), "recheck");
