@@ -217,11 +217,13 @@ export class Sync {
     const savedAt = Math.max(this.clock.now(), (sync.syncedAt ?? 0) + 1);
     try {
       // Before a big deletion, pin the previous text. A pin never becomes the
-      // head, and is sealed with the savedAt of the text it holds (not this
-      // write's), so a restore never ranks it above a newer head.
+      // head, and is sealed with the savedAt of exactly the text it holds
+      // (syncedTextAt, not the syncedAt floor, which may be another text's,
+      // nor this write's; null if unknown), so a restore never ranks it above
+      // a newer head.
       const prev = previous ?? sync.syncedText;
       if (bigCut(prev, text) && this.pinned !== prev) {
-        await this.#put(prev, { keep: true, savedAt: sealedAt(previous === undefined ? sync.syncedAt : previousAt) });
+        await this.#put(prev, { keep: true, savedAt: sealedAt(previous === undefined ? sync.syncedTextAt : previousAt) });
         this.pinned = prev;
       }
       const result = await this.#put(text, { parent: parent ?? sync.lastServerKey, keepalive, savedAt });

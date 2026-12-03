@@ -1102,3 +1102,35 @@ test("the conflict queue holds each key once, and a key is never fetched and pin
   assert.deepEqual(await kept(a.store, "conflict"), ["длинный текст другого телефона"]);
   assert.deepEqual((await a.store.getMeta("sync")).pendingConflicts, []);
 });
+
+// ---------- round 4: pins, pins-only restores, undated restores ----------
+
+test("a pin of the synced text is sealed with that text's own savedAt, never one borrowed from another text", async () => {
+  for (const sharedAt of ["dated", "undated"]) {
+    const clock = new Clock(), w = mockWorker(clock);
+    const p = await phone(w, clock, { text: "старый текст этого телефона" });
+    await p.sync.upload();                                      // syncedAt = T0, of this text
+    clock.t += MIN;
+    // Another phone, its clock 10 minutes behind, writes five versions; the
+    // last is the very text she has typed here too.
+    const behind = () => clock.now() - 10 * MIN;
+    const shared = "общий длинный текст, набранный на обоих телефонах";
+    for (const d of ["черновик 1", "черновик 2", "черновик 3", "черновик 4"]) await otherDevicePuts(w, p.keys, d, behind());
+    const at = sharedAt === "dated" ? behind() : undefined;
+    await otherDevicePuts(w, p.keys, shared, at);
+    await p.store.save(shared);
+    await p.sync.check();                                       // same text: synced, without uploading
+    assert.equal((await p.store.getMeta("sync")).syncedText, shared, sharedAt);
+    clock.t += MIN;
+    await otherDevicePuts(w, p.keys, "новее с другого телефона", behind() + 5 * MIN);
+    await p.store.save("");
+    p.sync.fetch = normalPutsFail(w);                           // the pin lands, the cut does not
+    await p.sync.upload();
+    const pin = w.puts().find((r) => r.headers["quick-keep"] === "1");
+    const sealed = await open(p.keys.encKey, p.keys.id, pin.body);
+    assert.equal(sealed.text, shared);
+    assert.equal(sealed.savedAt, at ?? null, `${sharedAt}: the pin's own text's savedAt`);
+    const found = await findBackup({ keys: p.keys, baseUrl: BASE, fetch: w.fetch });
+    assert.deepEqual([found.text, found.isHead], ["новее с другого телефона", true], sharedAt);
+  }
+});
