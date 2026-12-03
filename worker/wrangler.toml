@@ -18,11 +18,19 @@ name = "IP_LIMIT"
 namespace_id = "1001"
 simple = { limit = 120, period = 60 }
 
-# 30 PUTs per minute per note id.
+# 40 authenticated PUTs per minute per note id (counted only after the token
+# matched). The phone uploads at most once per 2 s debounce with one request in
+# flight (<= 30/min), plus the rare pin before a big deletion.
 [[ratelimits]]
 name = "PUT_LIMIT"
 namespace_id = "1002"
-simple = { limit = 30, period = 60 }
+simple = { limit = 40, period = 60 }
+
+# 10 failed write authentications (401/403) per minute per IP.
+[[ratelimits]]
+name = "AUTH_FAIL_LIMIT"
+namespace_id = "1003"
+simple = { limit = 10, period = 60 }
 
 # Local development only: `npx wrangler dev --env dev`.
 # DEV = "1" additionally allows http://localhost:<any port> as a CORS origin.
@@ -43,4 +51,9 @@ simple = { limit = 120, period = 60 }
 [[env.dev.ratelimits]]
 name = "PUT_LIMIT"
 namespace_id = "1002"
-simple = { limit = 30, period = 60 }
+simple = { limit = 40, period = 60 }
+
+[[env.dev.ratelimits]]
+name = "AUTH_FAIL_LIMIT"
+namespace_id = "1003"
+simple = { limit = 10, period = 60 }

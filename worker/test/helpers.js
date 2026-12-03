@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { handle } from "../src/index.js";
 
-export const ORIGIN = "https://ihormuliar.github.io";
+export const ORIGIN = "https://quick.oakline.me";
 export const DAY = 86_400_000;
 export const T0 = Date.UTC(2026, 11, 1, 12); // noon UTC, the injected "now"
 const MAX_MS = 9_999_999_999_999;
@@ -13,7 +13,8 @@ export const newToken = () => hex(32);
 
 // Rate limits are tested on their own; elsewhere they are lifted.
 const unlimited = { limit: async () => ({ success: true }) };
-export const testEnv = (extra = {}) => ({ ...env, IP_LIMIT: unlimited, PUT_LIMIT: unlimited, ...extra });
+export const testEnv = (extra = {}) =>
+  ({ ...env, IP_LIMIT: unlimited, PUT_LIMIT: unlimited, AUTH_FAIL_LIMIT: unlimited, ...extra });
 
 // A well-formed envelope: 0x01, then IV + padded ciphertext + tag of `padded` bytes total body 29 + padded.
 export function envelope(padded = 16384, fill = 7) {
