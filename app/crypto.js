@@ -4,6 +4,8 @@
 export const SALT = "quick.ihormuliar.github.io/v1";
 export const ITERATIONS = 1_000_000;
 export const MIN_PASSWORD = 16;
+export const MIN_DISTINCT = 10;
+export const MIN_BITS = 70;
 const VERSION = 1;
 const IV_BYTES = 12;
 const MIN_PADDED = 16 * 1024;
@@ -13,6 +15,27 @@ const dec = new TextDecoder("utf-8", { fatal: true });
 const subtle = () => globalThis.crypto.subtle;
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const hkdf = (info) => ({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: enc.encode(info) });
+
+// Why a new password is too weak, or null. The salt is a constant and the id
+// is public, so the password alone protects the backup (storage-design §2).
+// Needs 16+ characters, 10+ different ones, and a rough strength estimate of
+// 70+ bits: each character counts log2(size of its alphabet), except repeats
+// and steps like "abc" or "123". iOS's suggested passwords pass easily.
+export function passwordProblem(password) {
+  const chars = [...password];
+  if (chars.length < MIN_PASSWORD) return "short";
+  if (new Set(chars).size < MIN_DISTINCT) return "weak";
+  const pools = [[/[a-z]/, 26], [/[A-Z]/, 26], [/[0-9]/, 10], [/[ -~]/, 33]];
+  let pool = 0;
+  for (const [re, size] of pools) if (chars.some((c) => re.test(c))) pool += size;
+  if (chars.some((c) => !/[ -~]/.test(c))) pool += 66; // Cyrillic and the rest
+  let counted = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const step = i ? chars[i].codePointAt(0) - chars[i - 1].codePointAt(0) : 99;
+    if (Math.abs(step) > 1) counted++;
+  }
+  return counted * Math.log2(pool) >= MIN_BITS ? null : "weak";
+}
 
 // password -> { encKey (non-extractable AES-GCM key), id (32 hex), writeToken (64 hex) }.
 // The password itself is not kept anywhere.

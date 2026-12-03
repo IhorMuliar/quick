@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { pbkdf2Sync, hkdfSync, createCipheriv, createHash } from "node:crypto";
-import { deriveKeys, seal, open, pad, SALT, ITERATIONS, MIN_PASSWORD } from "../crypto.js";
+import { deriveKeys, seal, open, pad, passwordProblem, SALT, ITERATIONS, MIN_PASSWORD } from "../crypto.js";
 import { testKeys } from "./helpers.js";
 
 const PW = "xumgo3-tekxeb-Mizpyb";
@@ -110,4 +110,21 @@ test("envelope size reveals only the size bucket", async () => {
   const longer = await seal(k.encKey, k.id, { text: "б".repeat(5000), savedAt: 1, device: "a" });
   assert.equal(short.length, longer.length);
   assert.equal(short.length, 16384 + 29);
+});
+
+// ---------- password strength ----------
+
+test("password strength: iOS's suggested passwords pass", () => {
+  for (const pw of ["xumgo3-tekxeb-Mizpyb", "Bozkek-6qyrga-cewnuv", "hydPuq-mubma3-vejsyX", "fijhu8-Jovxag-pyrwaz"]) {
+    assert.equal(passwordProblem(pw), null, pw);
+  }
+  assert.equal(passwordProblem("корова молоко трава поле"), null);
+});
+
+test("password strength: short, repeated or sequential passwords are refused", () => {
+  assert.equal(passwordProblem("xumgo3-tekxeb"), "short");
+  for (const pw of ["aaaaaaaaaaaaaaaa", "аааааааааааааааааааа", "Aa1!Aa1!Aa1!Aa1!", "abcdefghijklmnopqr",
+    "1234567890123456", "0987612345abcdef", "zyxwvutsrqponmlkji"]) {
+    assert.equal(passwordProblem(pw), "weak", pw);
+  }
 });
