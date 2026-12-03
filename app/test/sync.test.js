@@ -933,3 +933,60 @@ test("400 is permanent too; a note that would pad past 8 MiB is not even sent", 
   assert.equal(clock.pending(), 0);
   assert.equal((await p.store.current()).text, huge); // the phone keeps it all
 });
+
+// ---------- round 3 ----------
+
+// Pins go through; every normal PUT gets a 503.
+const normalPutsFail = (w) => async (url, init = {}) =>
+  (init.method === "PUT" && !init.headers?.["Quick-Keep"] ? new Response("busy", { status: 503 }) : w.fetch(url, init));
+
+test("a pin is sealed with the savedAt of the text it holds: restore never ranks it above a newer head", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "длинный текст, который потом вырежут" });
+  await p.sync.upload();
+  const { syncedAt } = await p.store.getMeta("sync");
+  clock.t += 30_000;
+  await otherDevicePuts(w, p.keys, "новее с другого телефона", clock.now()); // a committed, newer head
+  clock.t += 30_000;
+  await p.store.save("");
+  p.sync.fetch = normalPutsFail(w);               // the pin lands, the cut itself does not
+  await p.sync.upload();
+  const pin = w.puts().find((r) => r.headers["quick-keep"] === "1");
+  assert.equal((await open(p.keys.encKey, p.keys.id, pin.body)).savedAt, syncedAt);
+  const found = await findBackup({ keys: p.keys, baseUrl: BASE, fetch: w.fetch });
+  assert.deepEqual([found.text, found.isHead], ["новее с другого телефона", true]);
+});
+
+test("restore ranking: on a tie the head wins over a pin of the same text", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "длинный текст, который потом вырежут" });
+  await p.sync.upload();
+  const head = w.head(p.keys.id);
+  clock.t += MIN;
+  await p.store.save("");
+  p.sync.fetch = normalPutsFail(w);
+  await p.sync.upload();
+  assert.ok(w.versions(p.keys.id).some((k) => k.endsWith("-k")));
+  const found = await findBackup({ keys: p.keys, baseUrl: BASE, fetch: w.fetch });
+  assert.deepEqual([found.key, found.isHead], [head, true]);
+});
+
+test("pins made for a conflict or from history keep their own savedAt; unknown stays unknown", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "длинная заметка в копии" });
+  await p.sync.upload();
+  const { syncedAt } = await p.store.getMeta("sync");
+  clock.t += MIN;
+  await restoreToCopy({ keys: p.keys, baseUrl: BASE, fetch: w.fetch, now: clock.now(), text: "коротко" });
+  const pin = w.puts().find((r) => r.headers["quick-keep"] === "1");
+  assert.equal((await open(p.keys.encKey, p.keys.id, pin.body)).savedAt, syncedAt);
+  // A conflict whose text has no sealed savedAt is pinned without one.
+  clock.t += MIN;
+  await otherDevicePuts(w, p.keys, "длинный текст без даты с другого телефона", undefined);
+  await p.store.save("x");
+  await p.sync.upload();
+  const pins = w.puts().filter((r) => r.headers["quick-keep"] === "1");
+  const last = await open(p.keys.encKey, p.keys.id, pins.at(-1).body);
+  assert.equal(last.text, "длинный текст без даты с другого телефона");
+  assert.equal(last.savedAt, null);
+});

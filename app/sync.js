@@ -106,7 +106,7 @@ export class Sync {
     // synced (a rollback, or a replayed old copy). Keep both.
     await this.store.addVersion("conflict", remote);
     this.onNotice("conflict");
-    return this.upload({ force: true, parent: head, previous: remote });
+    return this.upload({ force: true, parent: head, previous: remote, previousAt: payload.savedAt });
   }
 
   // The note record is gone (a partial wipe) but the key is not. Nothing is
@@ -184,7 +184,7 @@ export class Sync {
     if (this.again) { this.again = false; return this.upload(); }
   }
 
-  async #send({ keepalive = false, force = false, parent, previous }) {
+  async #send({ keepalive = false, force = false, parent, previous, previousAt }) {
     const sync = (await this.store.getMeta("sync")) ?? {};
     const cur = await this.store.current();
     if (cur === undefined) return;                       // no note record: never upload (see #recover)
@@ -195,10 +195,12 @@ export class Sync {
     if (text === this.refused) return;
     const savedAt = Math.max(this.clock.now(), (sync.syncedAt ?? 0) + 1);
     try {
-      // Before a big deletion, pin the previous text. A pin never becomes the head.
+      // Before a big deletion, pin the previous text. A pin never becomes the
+      // head, and is sealed with the savedAt of the text it holds (not this
+      // write's), so a restore never ranks it above a newer head.
       const prev = previous ?? sync.syncedText;
       if (bigCut(prev, text) && this.pinned !== prev) {
-        await this.#put(prev, { keep: true, savedAt });
+        await this.#put(prev, { keep: true, savedAt: sealedAt(previous === undefined ? sync.syncedAt : previousAt) });
         this.pinned = prev;
       }
       const result = await this.#put(text, { parent: parent ?? sync.lastServerKey, keepalive, savedAt });
@@ -239,9 +241,9 @@ export class Sync {
       // Unknown (queued by an older build): judge by the note as it is now.
       const cut = uploaded ? !blank(text) && (uploaded.blank || uploaded.length * 2 < text.length) : bigCut(text, local);
       if (text !== undefined && cut) {
-        // Sealed with its own savedAt, so a pin never looks newer than it was.
-        const at = typeof payload.savedAt === "number" ? payload.savedAt : this.clock.now();
-        await this.#put(text, { keep: true, savedAt: at });
+        // Sealed with its own savedAt (unknown stays unknown), so a pin never
+        // looks newer than it was.
+        await this.#put(text, { keep: true, savedAt: sealedAt(payload.savedAt) });
       }
       const differs = text !== undefined && text !== local;
       await this.store.settleConflict(key, differs ? text : undefined); // gone: nothing to keep
@@ -256,6 +258,10 @@ export class Sync {
     this.onNotice("failed");
   }
 }
+
+// The savedAt a pin is sealed with: that of the text it holds, or null
+// (unknown: a restore ranks it below every dated version).
+const sealedAt = (at) => (typeof at === "number" && Number.isFinite(at) ? at : null);
 
 const refusal = (status) => Object.assign(new Error(`PUT ${status}`), { status, permanent: true });
 
@@ -286,7 +292,7 @@ export async function restoreToCopy({ keys, baseUrl, fetch, now, text }) {
   const head = res.ok && res.headers.get("Quick-Fallback") !== "1" ? res.headers.get("Quick-Key") : null;
   const prev = res.ok ? await open(keys.encKey, keys.id, await res.arrayBuffer()).catch(() => null) : null;
   const savedAt = Math.max(now, (prev?.savedAt ?? 0) + 1);
-  if (bigCut(prev?.text, text)) await putText({ keys, base, fetch, text: prev.text, savedAt, keep: true });
+  if (bigCut(prev?.text, text)) await putText({ keys, base, fetch, text: prev.text, savedAt: sealedAt(prev.savedAt), keep: true });
   return await putText({ keys, base, fetch, text, savedAt, parent: head });
 }
 
@@ -302,7 +308,8 @@ export function behindDays(sync, localText, now) {
 // envelope, never by the server's keys or its head pointer (a hostile server
 // could re-serve an old version as the head). So it reads the head and the
 // newest RESTORE_LOOK unpinned and pinned versions from `/list`, and takes
-// the greatest sealed savedAt; on a tie the head, then an unpinned version.
+// the greatest sealed savedAt; on a tie the head, then an unpinned version,
+// and a pin last (a pin is sealed with the savedAt of the text it holds).
 // The others stay in the copy, listed on history.html. A head that is
 // missing is fine: versions are enough. Throws if any of them cannot be
 // fetched (offline, server error), so a lookup is complete or not at all.
@@ -315,13 +322,16 @@ export async function findBackup({ keys, baseUrl, fetch }) {
   const newest = (pinned) => versions.filter((v) => v.keep === pinned).slice(0, RESTORE_LOOK).map((v) => v.key);
   const candidates = [...new Set([head, ...newest(false), ...newest(true)].filter(Boolean))];
   const rank = (p) => (typeof p.savedAt === "number" && Number.isFinite(p.savedAt) ? p.savedAt : -Infinity);
+  const pins = new Set(versions.filter((v) => v.keep).map((v) => v.key));
+  const kind = (key) => (key === head ? 0 : pins.has(key) ? 2 : 1); // on a tie, lower wins
+  const better = (a, b) => rank(a) > rank(b) || (rank(a) === rank(b) && kind(a.key) < kind(b.key));
   let best = null;
   for (const key of candidates) {
     const r = await fetch(`${base}/v/${key}`, { method: "GET" });
     if (r.status === 404) continue; // pruned since the list
     if (!r.ok) throw new Error(`GET ${r.status}`);
     const payload = await open(keys.encKey, keys.id, await r.arrayBuffer()).catch(() => null);
-    if (payload && (!best || rank(payload) > rank(best))) best = { key, ...payload };
+    if (payload && (!best || better({ key, ...payload }, best))) best = { key, ...payload };
   }
   if (!best) return { found: true, unreadable: true };
   return { found: true, key: best.key, text: best.text, savedAt: rank(best) === -Infinity ? null : best.savedAt,
