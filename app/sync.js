@@ -22,12 +22,19 @@ export const keyTime = (key) => 9_999_999_999_999 - Number(key.slice(0, 13));
 
 // Is a sealed payload strictly newer than what this phone last synced? Decided
 // by the savedAt inside the ciphertext, which the server cannot change.
-// Never synced: anything is. Synced without a known savedAt: nothing is.
+// A known syncedAt decides (also after a restore from a version that was not
+// the head, which leaves no lastServerKey). Never synced: anything is.
+// Synced without a known savedAt: nothing is.
 export function isNewer(savedAt, sync) {
   if (typeof savedAt !== "number") return false;
-  if (!sync.lastServerKey) return true;
-  return typeof sync.syncedAt === "number" && savedAt > sync.syncedAt;
+  if (typeof sync.syncedAt === "number") return savedAt > sync.syncedAt;
+  return !sync.lastServerKey;
 }
+
+// A found copy as the store takes it. Only the head's key may become
+// lastServerKey (and so the next Quick-Parent): a version restored from a
+// pin, a Quick-Fallback or any other non-head key leaves it null.
+const asRemote = (found) => ({ text: found.text, key: found.isHead ? found.key : null, savedAt: found.savedAt });
 
 export class Sync {
   // keys: { encKey, id, writeToken, device }; clock: { now, setTimeout, clearTimeout }
@@ -152,7 +159,7 @@ export class Sync {
     } catch {
       return this.#failed(() => this.check(), "recheck");
     }
-    const remote = found.found && !found.unreadable ? { text: found.text, key: found.key, savedAt: found.savedAt } : null;
+    const remote = found.found && !found.unreadable ? asRemote(found) : null;
     try {
       const r = await this.store.settleLookup(remote, { mayTake: this.inputs === inputsAtStart });
       if (r.took) this.onRemoteText(r.text);
@@ -357,7 +364,7 @@ export async function connect({ password, store, baseUrl, fetch, device, create 
   }
   if (found.unreadable) return { result: "unreadable" };
   if (!found.found && !create) return { result: "missing" };
-  const remote = found.found ? { text: found.text, key: found.key, savedAt: found.savedAt } : null;
+  const remote = found.found ? asRemote(found) : null;
   const r = await store.connect(keys, remote, { lookupPending: Boolean(found.offline) });
   return { result: remote ? "restored" : "created", offline: Boolean(found.offline), ...r };
 }

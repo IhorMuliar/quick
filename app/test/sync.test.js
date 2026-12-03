@@ -990,3 +990,32 @@ test("pins made for a conflict or from history keep their own savedAt; unknown s
   assert.equal(last.text, "длинный текст без даты с другого телефона");
   assert.equal(last.savedAt, null);
 });
+
+test("restoring a pins-only chain never makes the pin lastServerKey or the next Quick-Parent", async () => {
+  const pwd = "only a pin in this chain!!";
+  for (const how of ["restore", "late lookup"]) {
+    const clock = new Clock(), w = mockWorker(clock);
+    const k = await testKeys(pwd);
+    const pin = await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text: "закреплённый текст", savedAt: clock.now(), keep: true });
+    const { store, idb } = await loadedStore(freshIdb(), clock);
+    if (how === "late lookup") w.state.offline = true;
+    await connect({ password: pwd, store, baseUrl: BASE, fetch: w.fetch, device: "d", create: how !== "restore", iterations: 1000 });
+    w.state.offline = false;
+    const p = await phone(w, clock, { idb, password: pwd, sync: await store.getMeta("sync") });
+    await p.sync.check();
+    assert.equal((await p.store.current()).text, "закреплённый текст", how);
+    assert.equal((await p.store.getMeta("sync")).lastServerKey, null, how);
+    clock.t += MIN;
+    await typeAndSave(p, "закреплённый текст и дальше");
+    await p.sync.upload();
+    const put = w.puts().at(-1);
+    assert.equal(await decryptPut(p.keys, put), "закреплённый текст и дальше");
+    assert.equal(put.headers["quick-parent"], undefined, `${how}: no parent named after ${pin.key}`);
+    assert.equal((await p.store.getMeta("sync")).lastServerKey, w.head(k.id));
+  }
+});
+
+test("isNewer: a known syncedAt decides even without lastServerKey", () => {
+  assert.equal(isNewer(5, { lastServerKey: null, syncedAt: 6 }), false);
+  assert.equal(isNewer(7, { lastServerKey: null, syncedAt: 6 }), true);
+});
