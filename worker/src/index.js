@@ -139,7 +139,6 @@ async function put(request, env, id, ip, now, reply) {
   const digest = await sha256(hexToBytes(token[1]));
   const stored = await env.BUCKET.get(authKey);
   if (stored && !sameDigest(await stored.text(), digest)) return await refuse("Wrong write token\n", 403);
-  if (!(await env.PUT_LIMIT.limit({ key: id })).success) return reply("Too many requests\n", 429);
 
   const body = await readCapped(request);
   if (!body) return reply("Body over 8 MiB\n", 413);
@@ -153,6 +152,9 @@ async function put(request, env, id, ip, now, reply) {
     const winner = await env.BUCKET.get(authKey);
     if (!winner || !sameDigest(await winner.text(), digest)) return await refuse("Wrong write token\n", 403);
   }
+  // Charged only now, when the token matched (or just claimed the id), so a
+  // failed claim or a wrong token never uses up the id's write allowance.
+  if (!(await env.PUT_LIMIT.limit({ key: id })).success) return reply("Too many requests\n", 429);
 
   // A pin is a side copy: stored and never pruned, but it never becomes the head.
   const pinned = keepHeader === "1";

@@ -54,3 +54,16 @@ export async function seedAuth(id, token) {
   await env.BUCKET.put(`n/${id}/auth`, hash);
   return hash;
 }
+
+// The real R2 bucket with some methods replaced, to stage races deterministically.
+export function wrapBucket(overrides) {
+  const b = env.BUCKET;
+  return {
+    get: (...a) => b.get(...a),
+    head: (...a) => b.head(...a),
+    put: (...a) => b.put(...a),
+    list: (...a) => b.list(...a),
+    delete: (...a) => b.delete(...a),
+    ...overrides,
+  };
+}

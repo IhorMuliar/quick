@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { call, DAY, envelope, listKeys, newId, newToken, put, seedAuth, seedVersion, T0, testEnv } from "./helpers.js";
+import { call, DAY, envelope, listKeys, newId, newToken, put, seedAuth, seedVersion, T0, testEnv, wrapBucket } from "./helpers.js";
 
 describe("write and read", () => {
   it("round-trips the exact bytes through head, /v/:key, /list and /look", async () => {
@@ -309,6 +309,29 @@ describe("rate limits (real Rate Limiting bindings from wrangler.toml)", () => {
     expect((await put(id, undefined, { e, headers: from("198.51.100.66") })).status).toBe(429); // 401s count too
     // Her saves still have the full allowance (39 left after the first).
     for (let i = 0; i < 39; i++) expect((await put(id, token, { e, headers: from("198.51.100.1") })).status).toBe(201);
+    expect(await listKeys(id)).toHaveLength(40);
+  });
+
+  it("charges the id only after a claim succeeded, so writers losing the claim race cost nothing", async () => {
+    const id = newId();
+    const token = newToken();
+    await seedAuth(id, token); // her first PUT has claimed the id; its version is not stored yet
+    // Each of these saw no auth object (they read before her claim landed), so they
+    // try to claim the id themselves, lose, and get 403.
+    const racing = () => {
+      let hidden = false;
+      const bucket = wrapBucket({
+        get: (k, ...rest) => {
+          if (k === `n/${id}/auth` && !hidden) return (hidden = true), Promise.resolve(null);
+          return env.BUCKET.get(k, ...rest);
+        },
+      });
+      return testEnv({ PUT_LIMIT: env.PUT_LIMIT, BUCKET: bucket });
+    };
+    for (let i = 0; i < 50; i++) expect((await put(id, newToken(), { e: racing() })).status).toBe(403);
+    const e = testEnv({ PUT_LIMIT: env.PUT_LIMIT });
+    for (let i = 0; i < 40; i++) expect((await put(id, token, { e })).status).toBe(201);
+    expect((await put(id, token, { e })).status).toBe(429);
     expect(await listKeys(id)).toHaveLength(40);
   });
 
