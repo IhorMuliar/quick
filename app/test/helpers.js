@@ -80,12 +80,14 @@ const sha256 = async (s) => Buffer.from(await crypto.subtle.digest("SHA-256", Bu
 
 // The Worker as the contract describes it: a head pointer that only normal
 // PUTs move, pins (`Quick-Keep: 1`) that never become the head, conflict =
-// Quick-Parent ≠ the replaced head, `/list` = { head, versions }.
+// Quick-Parent ≠ the replaced head (and a head was there), `/list` = { head,
+// versions } with `keep` = `pinned`, and GET with no head serves the newest
+// unpinned version, else the newest pin, marked `Quick-Fallback: 1`.
 // `log` records every request.
 export function mockWorker(clock) {
   const notes = new Map(); // id -> { auth, head, versions: Map(key -> bytes) }
   const log = [];
-  const state = { offline: false, failPuts: 0, putStatus: 0, seq: 0 };
+  const state = { offline: false, failPuts: 0, putStatus: 0, getStatus: 0, seq: 0 };
   const reply = (body, status, headers = {}) => new Response(body, { status, headers });
   const sorted = (n) => [...n.versions.keys()].sort();
   const newKey = (pinned) => `${String(9_999_999_999_999 - clock.now()).padStart(13, "0")}-${String(1e15 - ++state.seq).padStart(16, "0")}${pinned ? "-k" : ""}`;
@@ -120,18 +122,26 @@ export function mockWorker(clock) {
       const prevHead = note.head;
       note.head = k;
       const parent = headers["quick-parent"] ?? "";
-      return reply(JSON.stringify({ key: k, prevHead, conflict: parent !== (prevHead ?? "") }), 201, json);
+      return reply(JSON.stringify({ key: k, prevHead, conflict: prevHead !== null && parent !== prevHead }), 201, json);
     }
+    if (state.getStatus) return reply("", state.getStatus);
     if (view === "list") {
       if (!n) return reply(JSON.stringify({ head: null, versions: [] }), 200);
       return reply(JSON.stringify({ head: n.head, versions: sorted(n).map((k) => ({
-        key: k, at: 9_999_999_999_999 - Number(k.slice(0, 13)), size: n.versions.get(k).length, keep: k.endsWith("-k") })) }), 200);
+        key: k, at: 9_999_999_999_999 - Number(k.slice(0, 13)), size: n.versions.get(k).length,
+        keep: k.endsWith("-k"), pinned: k.endsWith("-k") })) }), 200);
     }
-    const k = key ?? n?.head;
+    let k = key ?? n?.head;
+    const extra = {};
+    if (!key && n && !n.versions.has(k)) {
+      const all = sorted(n);
+      k = [...all.filter((v) => !v.endsWith("-k")), ...all.filter((v) => v.endsWith("-k"))][0];
+      extra["Quick-Fallback"] = "1";
+    }
     const bytes = k && n?.versions.get(k);
     if (!bytes) return reply("", 404);
-    if (view === "look") return reply(Buffer.from(bytes).toString("base64"), 200, { "Quick-Key": k });
-    return reply(bytes.slice(), 200, { "Quick-Key": k, "Content-Type": "application/octet-stream" });
+    if (view === "look") return reply(Buffer.from(bytes).toString("base64"), 200, { "Quick-Key": k, ...extra });
+    return reply(bytes.slice(), 200, { "Quick-Key": k, "Content-Type": "application/octet-stream", ...extra });
   }
 
   const unpinned = (id) => sorted(notes.get(id)).filter((k) => !k.endsWith("-k"));
@@ -147,6 +157,8 @@ export function mockWorker(clock) {
       for (const k of unpinned(id).slice(0, count)) n.versions.delete(k);
       n.head = unpinned(id)[0] ?? null;
     },
+    // The head pointer is gone (or was never set): only versions remain.
+    dropHead: (id) => { notes.get(id).head = null; },
     // A hostile server re-serves an old version as a brand-new head (newest key).
     replayAsHead: (id, oldKey) => {
       const n = notes.get(id), k = newKey(false);

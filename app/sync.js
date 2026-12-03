@@ -11,6 +11,7 @@ export const MAX_BACKOFF = 5 * 60_000;
 export const KEEPALIVE_LIMIT = 64 * 1024;
 export const NOTICE_AFTER = 3 * 24 * 60 * 60_000;
 export const MAX_BODY = 8 * 1024 * 1024; // the Worker refuses larger bodies (413)
+export const RESTORE_LOOK = 5; // a restore reads the head and the newest 5 unpinned and 5 pinned versions
 
 const blank = (t) => !t || t.trim() === "";
 // Clearing or halving: the previous text is pinned on the server first.
@@ -31,7 +32,7 @@ export function isNewer(savedAt, sync) {
 export class Sync {
   // keys: { encKey, id, writeToken, device }; clock: { now, setTimeout, clearTimeout }
   constructor({ store, keys, baseUrl, fetch, clock, onRemoteText = () => {}, onNotice = () => {} }) {
-    Object.assign(this, { store, keys, fetch, clock, onRemoteText, onNotice });
+    Object.assign(this, { store, keys, baseUrl, fetch, clock, onRemoteText, onNotice });
     this.base = `${baseUrl}/v1/n/${keys.id}`;
     this.inFlight = false;
     this.again = false;
@@ -70,6 +71,7 @@ export class Sync {
 
   async check() {
     const inputsAtStart = this.inputs;
+    if ((await this.store.getMeta("sync"))?.lookupPending) return this.#lookup(inputsAtStart);
     let res, payload = null;
     try {
       res = await this.fetch(this.base, { method: "GET", cache: "no-store" });
@@ -78,7 +80,9 @@ export class Sync {
     } catch {
       return this.#failed(() => this.check(), "recheck");
     }
-    const head = res.ok ? res.headers.get("Quick-Key") : null;
+    // Quick-Fallback: no head, the Worker served its newest version instead.
+    // That key is not the head: never a parent, never lastServerKey.
+    const head = res.ok && res.headers.get("Quick-Fallback") !== "1" ? res.headers.get("Quick-Key") : null;
     const sync = (await this.store.getMeta("sync")) ?? {};
     for (const c of pendingConflicts(sync)) await this.#keepOther(c);
     const cur = await this.store.current();
@@ -137,6 +141,28 @@ export class Sync {
     return this.check();
   }
 
+  // Setup could not look the id up (offline, or a server error): nothing is
+  // uploaded until a lookup completes. A copy found then is taken like a
+  // restore (a blank, untouched note takes it; otherwise it is kept as
+  // `conflict`); only "no versions at all" lets this phone start the copy.
+  async #lookup(inputsAtStart) {
+    let found;
+    try {
+      found = await findBackup({ keys: this.keys, baseUrl: this.baseUrl, fetch: this.fetch });
+    } catch {
+      return this.#failed(() => this.check(), "recheck");
+    }
+    const remote = found.found && !found.unreadable ? { text: found.text, key: found.key, savedAt: found.savedAt } : null;
+    try {
+      const r = await this.store.settleLookup(remote, { mayTake: this.inputs === inputsAtStart });
+      if (r.took) this.onRemoteText(r.text);
+      if (r.conflict) this.onNotice("conflict");
+    } catch {
+      return this.#failed(() => this.check(), "recheck");
+    }
+    return this.check();
+  }
+
   // ---- upload ----
 
   async upload(opts = {}) {
@@ -162,6 +188,7 @@ export class Sync {
     const sync = (await this.store.getMeta("sync")) ?? {};
     const cur = await this.store.current();
     if (cur === undefined) return;                       // no note record: never upload (see #recover)
+    if (sync.lookupPending) return;                      // setup has not looked the id up yet (see #lookup)
     const text = cur.text;
     if (!force && !sync.dirty && text === sync.syncedText) return;
     if (blank(text) && !sync.lastServerKey) return;     // a backup never starts blank
@@ -256,7 +283,7 @@ export async function restoreToCopy({ keys, baseUrl, fetch, now, text }) {
   const base = `${baseUrl}/v1/n/${keys.id}`;
   const res = await fetch(base, { method: "GET", cache: "no-store" });
   if (!res.ok && res.status !== 404) throw new Error(`GET ${res.status}`);
-  const head = res.ok ? res.headers.get("Quick-Key") : null;
+  const head = res.ok && res.headers.get("Quick-Fallback") !== "1" ? res.headers.get("Quick-Key") : null;
   const prev = res.ok ? await open(keys.encKey, keys.id, await res.arrayBuffer()).catch(() => null) : null;
   const savedAt = Math.max(now, (prev?.savedAt ?? 0) + 1);
   if (bigCut(prev?.text, text)) await putText({ keys, base, fetch, text: prev.text, savedAt, keep: true });
@@ -270,25 +297,35 @@ export function behindDays(sync, localText, now) {
   return since >= NOTICE_AFTER ? Math.floor(since / (24 * 60 * 60_000)) : 0;
 }
 
-// The newest readable version for these keys. Only reads; a missing copy is
-// reported, never created. Returns { found: false }, { found: true,
-// unreadable: true } or { found: true, key, text, savedAt }.
+// The copy to restore. Only reads; a missing copy is reported, never
+// created. Which text is newest is decided by the savedAt sealed inside each
+// envelope, never by the server's keys or its head pointer (a hostile server
+// could re-serve an old version as the head). So it reads the head and the
+// newest RESTORE_LOOK unpinned and pinned versions from `/list`, and takes
+// the greatest sealed savedAt; on a tie the head, then an unpinned version.
+// The others stay in the copy, listed on history.html. A head that is
+// missing is fine: versions are enough. Throws if any of them cannot be
+// fetched (offline, server error), so a lookup is complete or not at all.
+// Returns { found: false }, { found: true, unreadable: true } or
+// { found: true, key, text, savedAt, isHead }.
 export async function findBackup({ keys, baseUrl, fetch }) {
   const base = `${baseUrl}/v1/n/${keys.id}`;
-  const res = await fetch(base, { method: "GET", cache: "no-store" });
-  if (res.status === 404) return { found: false };
-  if (!res.ok) throw new Error(`GET ${res.status}`);
-  const head = res.headers.get("Quick-Key");
-  const read = async (key, r) => ({ found: true, key, ...(await open(keys.encKey, keys.id, await r.arrayBuffer())) });
-  try { return await read(head, res); } catch { /* try older versions */ }
-  for (const v of (await listBackup({ id: keys.id, baseUrl, fetch })).versions) {
-    if (v.key === head) continue;
-    try {
-      const r = await fetch(`${base}/v/${v.key}`, { method: "GET" });
-      if (r.ok) return await read(v.key, r);
-    } catch { /* next */ }
+  const { head, versions } = await listBackup({ id: keys.id, baseUrl, fetch });
+  if (!versions.length) return { found: false };
+  const newest = (pinned) => versions.filter((v) => v.keep === pinned).slice(0, RESTORE_LOOK).map((v) => v.key);
+  const candidates = [...new Set([head, ...newest(false), ...newest(true)].filter(Boolean))];
+  const rank = (p) => (typeof p.savedAt === "number" && Number.isFinite(p.savedAt) ? p.savedAt : -Infinity);
+  let best = null;
+  for (const key of candidates) {
+    const r = await fetch(`${base}/v/${key}`, { method: "GET" });
+    if (r.status === 404) continue; // pruned since the list
+    if (!r.ok) throw new Error(`GET ${r.status}`);
+    const payload = await open(keys.encKey, keys.id, await r.arrayBuffer()).catch(() => null);
+    if (payload && (!best || rank(payload) > rank(best))) best = { key, ...payload };
   }
-  return { found: true, unreadable: true };
+  if (!best) return { found: true, unreadable: true };
+  return { found: true, key: best.key, text: best.text, savedAt: rank(best) === -Infinity ? null : best.savedAt,
+    isHead: best.key === head };
 }
 
 // Setup and restore. The id is looked up first, so an existing copy is
@@ -304,24 +341,26 @@ export async function connect({ password, store, baseUrl, fetch, device, create 
     found = await findBackup({ keys, baseUrl, fetch });
   } catch {
     if (!create) throw Object.assign(new Error("offline"), { offline: true });
+    // Not a "no copy": the key is kept so she can go on, but nothing is
+    // uploaded until a lookup completes (Sync #lookup).
     found = { found: false, offline: true };
   }
   if (found.unreadable) return { result: "unreadable" };
   if (!found.found && !create) return { result: "missing" };
   const remote = found.found ? { text: found.text, key: found.key, savedAt: found.savedAt } : null;
-  const r = await store.connect(keys, remote);
+  const r = await store.connect(keys, remote, { lookupPending: Boolean(found.offline) });
   return { result: remote ? "restored" : "created", offline: Boolean(found.offline), ...r };
 }
 
-// { head, versions: [{ key, at, size, keep }] }, newest first. A pinned
-// (`keep`) version is never the head.
+// { head, versions: [{ key, at, size, keep }] }, newest first by the server's
+// keys (only for showing). A pinned (`keep`/`pinned`) version is never the head.
 export async function listBackup({ id, baseUrl, fetch }) {
   const res = await fetch(`${baseUrl}/v1/n/${id}/list`, { method: "GET", cache: "no-store" });
   if (res.status === 404) return { head: null, versions: [] };
   if (!res.ok) throw new Error(`list ${res.status}`);
   const { head, versions } = await res.json();
   return { head: head ?? null,
-    versions: versions.map((v) => ({ key: v.key, at: keyTime(v.key), size: v.size, keep: Boolean(v.keep) })) };
+    versions: versions.map((v) => ({ key: v.key, at: keyTime(v.key), size: v.size, keep: Boolean(v.keep || v.pinned) })) };
 }
 
 // What the main screen does after loading. Key lost but text present:

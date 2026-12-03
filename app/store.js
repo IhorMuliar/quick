@@ -220,31 +220,61 @@ export class Store {
   // text go in one transaction, so a kill in between cannot leave a key
   // without the note it belongs to. A blank note takes the copy's text; a
   // non-blank one stays, and the copy's text is kept as `conflict`.
-  // `remote` = { text, key, savedAt } or null. Returns { text, conflict }.
-  async connect(key, remote) {
-    const r = await this.#write(["note", "versions", "meta"], (tx) => this.#connect(tx, key, remote));
+  // `remote` = { text, key, savedAt } or null. `lookupPending`: setup could
+  // not look the id up, so nothing may be uploaded until a lookup completes
+  // (settleLookup). Returns { text, conflict }.
+  async connect(key, remote, { lookupPending = false } = {}) {
+    const r = await this.#write(["note", "versions", "meta"], async (tx) => {
+      const sync = { lastServerKey: null, syncedText: "", syncedAt: null, dirty: false, lastOkAt: this.now(),
+        pendingConflicts: [], lookupPending };
+      const r = await this.#take(tx, sync, remote, true);
+      tx.objectStore("meta").put(key, "key");
+      tx.objectStore("meta").put(sync, "sync");
+      return r;
+    });
     if (r.wrote) this.baseline = r.text;
     return { text: r.text, conflict: r.conflict };
   }
 
-  async #connect(tx, key, remote) {
+  // The lookup setup could not do has completed: `remote` is the copy found,
+  // or null for "no copy". Taken as in connect(), unless `mayTake` is false
+  // (she typed meanwhile): then even a blank note keeps hers and the copy is
+  // kept as `conflict`. Does nothing if no lookup is pending any more.
+  // Returns { took, text, conflict }.
+  async settleLookup(remote, { mayTake }) {
+    const r = await this.#write(["note", "versions", "meta"], async (tx) => {
+      const meta = tx.objectStore("meta");
+      const sync = await req(meta.get("sync"));
+      if (!sync?.lookupPending) return { wrote: false, conflict: false };
+      sync.lookupPending = false;
+      const r = await this.#take(tx, sync, remote, mayTake);
+      meta.put(sync, "sync");
+      return r;
+    });
+    if (r.wrote) this.baseline = r.text;
+    return { took: r.wrote, text: r.text, conflict: r.conflict };
+  }
+
+  // A copy found by a lookup, inside the caller's transaction: a blank note
+  // takes its text (if `mayTake`); a different note stays and the copy's text
+  // is kept as `conflict`. Updates `sync` in place.
+  async #take(tx, sync, remote, mayTake) {
     const now = this.now();
     const cur = await req(tx.objectStore("note").get("current"));
     const local = cur?.text ?? "";
-    let sync = { lastServerKey: null, syncedText: "", syncedAt: null, dirty: !blank(local), lastOkAt: now, pendingConflicts: [] };
     let text = local, conflict = false;
+    sync.dirty ||= !blank(local);
     if (remote) {
-      sync = { ...sync, lastServerKey: remote.key, syncedText: remote.text, syncedAt: remote.savedAt ?? null, dirty: false };
-      if (blank(local) && !blank(remote.text)) {
+      Object.assign(sync, { lastServerKey: remote.key, syncedText: remote.text, syncedAt: remote.savedAt ?? null, dirty: false });
+      if (mayTake && blank(local) && !blank(remote.text)) {
         tx.objectStore("note").put({ text: remote.text, savedAt: now }, "current");
         text = remote.text;
-      } else if (!blank(local) && local !== remote.text) {
-        tx.objectStore("versions").add({ at: now, kind: "conflict", text: remote.text });
-        sync.dirty = conflict = true;
+      } else if (local !== remote.text && !blank(remote.text)) {
+        await addOnce(tx.objectStore("versions"), "conflict", remote.text, now);
+        conflict = true;
+        sync.dirty = !blank(local); // a blank note is never uploaded over the copy
       }
     }
-    tx.objectStore("meta").put(key, "key");
-    tx.objectStore("meta").put(sync, "sync");
     return { text, conflict, wrote: text !== local };
   }
 

@@ -608,6 +608,123 @@ test("restore offline throws and writes nothing; an unreadable copy is not adopt
   assert.equal(await dump(idb), before);
 });
 
+test("setup whose lookup fails (server error or offline) never uploads until a lookup completes, then restores", async () => {
+  for (const fail of ["503", "offline"]) {
+    const clock = new Clock(), w = mockWorker(clock);
+    const old = await phone(w, clock, { text: "длинные записи с прошлого телефона" });
+    await old.sync.upload();
+    const puts = w.puts().length;
+    const { store, idb } = await loadedStore(freshIdb(), clock);
+    const breakIt = (on) => { if (fail === "503") w.state.getStatus = on ? 503 : 0; else w.state.offline = on; };
+    breakIt(true);
+    const r = await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "new", create: true, iterations: 1000 });
+    assert.equal(r.result, "created", fail);
+    assert.equal((await store.getMeta("sync")).lookupPending, true);
+    const p = await phone(w, clock, { idb, sync: await store.getMeta("sync") });
+    p.sync.check();
+    await typeAndSave(p, "новое");                 // she keeps typing; it is saved locally
+    await p.sync.flush();
+    await p.sync.upload({ force: true });
+    await clock.advance(10 * MIN);                 // lookups retried with back-off, still failing
+    assert.equal((await p.store.current()).text, "новое");
+    assert.equal(w.puts().length, puts, `${fail}: no PUT before a lookup completed`);
+    assert.ok(w.log.filter((q) => q.url.endsWith("/list")).length >= 3, "the lookup is retried");
+    breakIt(false);
+    await clock.advance(MAX_BACKOFF);
+    assert.equal((await p.store.getMeta("sync")).lookupPending, false);
+    assert.equal((await p.store.current()).text, "новое");
+    assert.deepEqual(await kept(p.store, "conflict"), ["длинные записи с прошлого телефона"]);
+    const [pin, mine] = w.puts().slice(puts);
+    assert.equal(await decryptPut(p.keys, pin), "длинные записи с прошлого телефона");
+    assert.equal(pin.headers["quick-keep"], "1");
+    assert.equal(await decryptPut(p.keys, mine), "новое");
+  }
+});
+
+test("setup whose lookup failed starts the copy only after a later lookup finds nothing", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  w.state.getStatus = 500;
+  await connect({ password: "fresh new password here!", store, baseUrl: BASE, fetch: w.fetch, device: "d", create: true, iterations: 1000 });
+  const p = await phone(w, clock, { idb, password: "fresh new password here!", sync: await store.getMeta("sync") });
+  await typeAndSave(p, "первая заметка");
+  await clock.advance(MAX_WAIT);
+  assert.equal(w.puts().length, 0);
+  w.state.getStatus = 0;
+  await p.sync.check();
+  assert.equal(w.puts().length, 1);
+  assert.equal(await decryptPut(p.keys, w.puts()[0]), "первая заметка");
+  assert.equal((await p.store.getMeta("sync")).lookupPending, false);
+});
+
+test("restore takes the greatest sealed savedAt, not a replayed old head; the head stays in the copy", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "версия 1" });
+  await p.sync.upload();
+  const oldKey = w.head(p.keys.id);
+  clock.t += MIN;
+  await p.store.save("версия 1 и 2");
+  await p.sync.upload();
+  clock.t += MIN;
+  const replayed = w.replayAsHead(p.keys.id, oldKey);
+  const found = await findBackup({ keys: await testKeys(PW), baseUrl: BASE, fetch: w.fetch });
+  assert.equal(found.text, "версия 1 и 2");
+  assert.equal(found.isHead, false);
+  const { store } = await loadedStore(freshIdb(), clock);
+  const r = await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "new", iterations: 1000 });
+  assert.deepEqual([r.result, r.text], ["restored", "версия 1 и 2"]);
+  assert.ok((await listBackup({ id: p.keys.id, baseUrl: BASE, fetch: w.fetch })).versions.some((v) => v.key === replayed));
+  // The first check keeps the replayed text as a version and puts hers back on top.
+  const n = await phone(w, clock, { idb: store.idb, sync: await store.getMeta("sync") });
+  await n.sync.check();
+  assert.equal((await n.store.current()).text, "версия 1 и 2");
+  assert.deepEqual(await kept(n.store, "conflict"), ["версия 1"]);
+  assert.equal(await decryptPut(p.keys, { body: w.bytes(p.keys.id, w.head(p.keys.id)) }), "версия 1 и 2");
+});
+
+test("restore with no head but versions (or only pins): restored from the versions", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "версия 1" });
+  await p.sync.upload();
+  clock.t += MIN;
+  await p.store.save("версия 2");
+  await p.sync.upload();
+  w.dropHead(p.keys.id);
+  const r = await findBackup({ keys: p.keys, baseUrl: BASE, fetch: w.fetch });
+  assert.deepEqual([r.found, r.text], [true, "версия 2"]);
+  // A chain that has only a pin: found, both by restore and by setup.
+  const k = await testKeys("only a pin in this chain!!");
+  await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text: "закреплённый текст", savedAt: clock.now(), keep: true });
+  assert.equal((await findBackup({ keys: k, baseUrl: BASE, fetch: w.fetch })).text, "закреплённый текст");
+  const { store } = await loadedStore(freshIdb(), clock);
+  const s = await connect({ password: "only a pin in this chain!!", store, baseUrl: BASE, fetch: w.fetch, device: "d", create: true, iterations: 1000 });
+  assert.deepEqual([s.result, s.text], ["restored", "закреплённый текст"]);
+});
+
+test("Quick-Fallback: a served version that is not the head is never a parent or lastServerKey", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const k = await testKeys(PW);
+  const pin = await putText({ keys: k, base: `${BASE}/v1/n/${k.id}`, fetch: w.fetch, text: "закреплённый текст", savedAt: clock.now(), keep: true });
+  const res = await w.fetch(`${BASE}/v1/n/${k.id}`);
+  assert.equal(res.headers.get("Quick-Fallback"), "1");
+  assert.equal(res.headers.get("Quick-Key"), pin.key);
+  // A phone with its own text (its setup lookup found nothing then) checks: it uploads with no parent.
+  clock.t += MIN;
+  const p = await phone(w, clock, { text: "моя заметка" });
+  await p.sync.check();
+  const put = w.puts().at(-1);
+  assert.equal(put.headers["quick-parent"], undefined);
+  assert.equal(await decryptPut(p.keys, put), "моя заметка");
+  const sync = await p.store.getMeta("sync");
+  assert.notEqual(sync.lastServerKey, pin.key);
+  assert.equal(sync.lastServerKey, w.head(k.id));
+  // history.html restoring into the copy also never names it as the parent.
+  w.dropHead(k.id);
+  clock.t += MIN;
+  await restoreToCopy({ keys: k, baseUrl: BASE, fetch: w.fetch, now: clock.now(), text: "из истории" });
+  assert.equal(w.puts().at(-1).headers["quick-parent"], undefined);
+});
+
 // ---------- ordering comes from inside the ciphertext ----------
 
 test("rollback refusal: an old version re-served under a newer key is not fast-forwarded", async () => {
