@@ -21,7 +21,7 @@ li { counter-increment: n; position: relative; padding-left: 30px; margin-top: 1
 li::before { content: counter(n); position: absolute; left: 0; top: 1px; width: 20px; height: 20px; border-radius: 10px;
   background: #1C1C1E; color: #fff; font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; }
 .gib { font: 11px/15px ui-monospace, Menlo, monospace; color: #6E6E73; background: #F2F2F7; border-radius: 8px;
-  padding: 6px 8px; margin-top: 6px; word-break: break-all; }
+  padding: 6px 8px; margin-top: 6px; word-break: break-all; white-space: pre-wrap; }
 .honest { margin-top: 14px; padding-top: 12px; border-top: .5px solid #C6C6C8; }
 
 /* history.html */

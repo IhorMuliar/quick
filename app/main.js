@@ -2,9 +2,9 @@
 // Storage rules live in store.js, backup in sync.js; this file only wires them up.
 
 import { BACKUP_URL, TOP_ARROW } from "./config.js";
-import { Store, acquireEditorLock } from "./store.js";
-import { Sync, findBackup, behindDays, launchMode } from "./sync.js";
-import { deriveKeys, MIN_PASSWORD } from "./crypto.js";
+import { Store, acquireEditorLock, releaseEditorLock } from "./store.js";
+import { Sync, connect, behindDays, launchMode } from "./sync.js";
+import { passwordProblem } from "./crypto.js";
 
 const $ = (id) => document.getElementById(id);
 const frame = $("frame"), sheet = $("sheet"), grow = $("grow"), text = $("text");
@@ -16,7 +16,8 @@ const randomHex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) 
 const store = new Store({ idb: indexedDB });
 let editable = false;
 let sync = null;
-const notes = { saveFailed: false, locked: false, paused: false, conflict: false, behind: 0 };
+let shown = null; // the text last put on screen by the app (not typed)
+const notes = { saveFailed: false, locked: false, paused: false, refused: "", conflict: false, behind: 0 };
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 
@@ -60,6 +61,7 @@ function showMessage(line) {
 // ---------- the sheet ----------
 
 function setText(value) {
+  shown = value;
   text.value = value;
   grow.dataset.value = value;
 }
@@ -83,7 +85,7 @@ text.addEventListener("input", () => {
 });
 
 // Saves are serialized; only the newest text waits its turn.
-let want = null, saving = null;
+let want = null, saving = null, saveRetry = 0;
 function requestSave() {
   if (!editable) return Promise.resolve();
   want = text.value;
@@ -99,8 +101,11 @@ async function runSaves() {
       if (notes.saveFailed) { notes.saveFailed = false; renderQuiet(); }
       sync?.changed();
     } catch {
-      notes.saveFailed = true; // the text stays on screen; next input or flush tries again
+      // The text stays on screen; the next input, flush or this timer tries again.
+      notes.saveFailed = true;
       renderQuiet();
+      clearTimeout(saveRetry);
+      saveRetry = setTimeout(() => { if (notes.saveFailed) requestSave(); }, 5_000);
       return;
     }
   }
@@ -109,7 +114,9 @@ async function runSaves() {
 async function flush() {
   localStorage.setItem("quick.scroll", String(Math.round(sheet.scrollTop)));
   if (!editable) return;
-  if (text.value !== store.baseline || notes.saveFailed) await requestSave();
+  // Only typing is saved here: a recovered note that is merely shown is
+  // written back by the launch check, from the newest copy there is.
+  if ((text.value !== store.baseline && text.value !== shown) || notes.saveFailed) await requestSave();
   else await saving;
   await sync?.flush();
 }
@@ -118,6 +125,9 @@ document.addEventListener("visibilitychange", () => {
   else sync?.check().then(updateBehind);
 });
 addEventListener("pagehide", flush);
+// Back from the versions page out of the back-forward cache: the lock was
+// given away, so start again from storage.
+addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
 // ---------- backup ----------
 
@@ -125,12 +135,14 @@ function startSync(key) {
   notes.paused = false;
   sync = new Sync({
     store, keys: key, baseUrl: BACKUP_URL, fetch: (...a) => fetch(...a), clock,
-    onRemoteText: async (remote, local) => {
-      if (text.value === local && !saving) setText(remote);
+    onRemoteText: async (remote) => {
+      if (text.value === shown && !saving) setText(remote);
       else { await store.addVersion("conflict", remote); notes.conflict = true; renderQuiet(); }
     },
     onNotice: (what) => {
       if (what === "conflict") notes.conflict = true;
+      if (what === "too-big" || what === "refused") notes.refused = what;
+      if (what === "ok") notes.refused = "";
       updateBehind();
     },
   });
@@ -143,20 +155,33 @@ async function updateBehind() {
   renderQuiet();
 }
 
-// One grey line after the text; never part of the note.
+// One grey line after the text; never part of the note. The conflict line
+// opens the versions page, where the other text is.
 function renderQuiet() {
-  let line = "", action = "";
+  let line = "", action = "", toHistory = false;
   if (notes.saveFailed) line = "Не удалось сохранить заметку. Текст на экране, попробую ещё раз.";
   else if (notes.locked) line = "Quick уже открыт в другом окне. Здесь можно только читать.";
   else if (notes.paused) action = "Копия на паузе: нужен пароль. Ввести пароль";
-  else if (notes.conflict) line = "Есть другая версия, она сохранена.";
+  else if (notes.refused === "too-big") line = "Заметка слишком большая для копии в интернете. На телефоне всё сохранено.";
+  else if (notes.refused) line = "Копия в интернете не принимает заметку. На телефоне всё сохранено.";
+  else if (notes.conflict) { line = "Есть другая версия, она сохранена. Нажмите, чтобы посмотреть."; toHistory = true; }
   else if (notes.behind) line = `Копия не обновлялась ${notes.behind} ${days(notes.behind)}. На телефоне всё сохранено — нужен интернет.`;
   quiet.textContent = line;
   quiet.hidden = !line;
+  quiet.dataset.history = toHistory ? "1" : "";
+  if (toHistory) quiet.setAttribute("role", "link"); else quiet.removeAttribute("role");
   quietAction.textContent = action;
   quietAction.hidden = !action;
 }
 quietAction.addEventListener("click", () => { restoreFrom = "frame"; show("restore"); });
+quiet.addEventListener("click", () => { if (quiet.dataset.history) openHistory(); });
+
+// The versions page: from the conflict line, or by holding the top arrow.
+async function openHistory() {
+  await flush().catch(() => {});
+  releaseEditorLock();
+  location.href = "history.html";
+}
 
 function days(n) {
   const a = n % 10, b = n % 100;
@@ -167,6 +192,8 @@ function days(n) {
 
 // ---------- arrows ----------
 
+const HOLD = 1_000;
+let holdTimer = 0, held = false;
 const arrows = { "arrow-top": TOP_ARROW, "arrow-bottom": TOP_ARROW === "end" ? "start" : "end" };
 for (const [id, where] of Object.entries(arrows)) {
   const b = $(id);
@@ -174,8 +201,21 @@ for (const [id, where] of Object.entries(arrows)) {
   // Keep focus where it is: closed keyboard stays closed, open stays open.
   b.addEventListener("pointerdown", (e) => e.preventDefault());
   b.addEventListener("mousedown", (e) => e.preventDefault());
-  b.addEventListener("click", () => go(where));
+  b.addEventListener("click", () => { if (!held) go(where); held = false; });
 }
+
+// The hidden way to the versions page: hold the top arrow for a second.
+// A normal tap still scrolls; nothing is drawn for it.
+const topArrow = $("arrow-top");
+topArrow.addEventListener("pointerdown", () => {
+  held = false;
+  clearTimeout(holdTimer);
+  holdTimer = setTimeout(() => { held = true; openHistory(); }, HOLD);
+});
+for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+  topArrow.addEventListener(type, () => clearTimeout(holdTimer));
+}
+topArrow.addEventListener("contextmenu", (e) => e.preventDefault());
 
 function go(where) {
   if (document.activeElement === text) {
@@ -233,70 +273,57 @@ function formError(form, line) {
   p.hidden = !line;
 }
 
-$("setup").addEventListener("submit", async (e) => {
+const PICK = "Нажмите в поле «Пароль» и выберите пароль, который предлагает iPhone.";
+
+$("setup").addEventListener("submit", (e) => {
   e.preventDefault();
-  const form = e.currentTarget, button = form.querySelector(".btn");
-  const pw = form.password.value;
-  if (pw.length < MIN_PASSWORD) {
-    return formError(form, "Пароль слишком короткий. Нажмите в поле «Пароль» и выберите пароль, который предлагает iPhone.");
-  }
+  const form = e.currentTarget, pw = form.password.value;
+  const problem = passwordProblem(pw);
+  if (problem === "short") return formError(form, `Пароль слишком короткий. ${PICK}`);
+  if (problem) return formError(form, `Этот пароль слишком простой: его легко подобрать. ${PICK}`);
   if (pw !== form.confirm.value) return formError(form, "Пароли не совпадают. Введите один и тот же пароль два раза.");
+  join(form, { password: pw, create: true });
+});
+
+$("restore").addEventListener("submit", (e) => {
+  e.preventDefault();
+  join(e.currentTarget, { password: e.currentTarget.password.value, create: false });
+});
+
+// Setup and restore share one path (sync.js connect()): the copy is looked up
+// first, so setup with a password that already has a copy restores it; key,
+// sync state and note are then saved in one transaction. Restore never
+// creates: after "no copy" only «Начать заново» leads to setup.
+async function join(form, { password, create }) {
+  const button = form.querySelector(".btn"), label = button.textContent;
   formError(form, "");
+  $("start-fresh").hidden = true;
   button.disabled = true;
+  button.textContent = create ? label : "Возвращаю…";
   try {
-    const keys = await deriveKeys(pw);
-    const local = (await store.current())?.text ?? "";
-    await store.setMeta("key", { ...keys, device: randomHex(4) });
-    await store.setMeta("sync", { lastServerKey: null, syncedText: "", dirty: !blank(local), lastOkAt: Date.now() });
-    showSheet(text.value || local, true);
+    const r = await connect({ password, store, baseUrl: BACKUP_URL, fetch: (...a) => fetch(...a), device: randomHex(4), create });
+    if (r.result === "unreadable") return formError(form, "Копию найти удалось, а прочитать — нет. Ничего не изменено.");
+    if (r.result === "missing") {
+      formError(form, "Пароль не подошёл. Выберите в подсказке пароль для «Quick» и попробуйте ещё раз.");
+      $("start-fresh").hidden = false;
+      return;
+    }
+    notes.conflict ||= r.conflict;
+    showSheet(r.text, true);
     startSync(await store.getMeta("key"));
-  } catch {
-    formError(form, "Не получилось. Попробуйте ещё раз.");
+  } catch (e) {
+    formError(form, e.offline ? "Нет связи с интернетом. Попробуйте ещё раз, когда он появится." : "Не получилось. Попробуйте ещё раз.");
   } finally {
     button.disabled = false;
+    button.textContent = label;
   }
-});
+}
 
 let restoreFrom = "setup";
 for (const b of document.querySelectorAll("[data-go]")) {
   b.addEventListener("click", () => {
-    if (b.dataset.go === "restore") { restoreFrom = "setup"; show("restore"); }
+    if (b.dataset.go === "restore") { if (restoreFrom !== "frame") restoreFrom = "setup"; show("restore"); }
     else show(restoreFrom);
   });
 }
-
-$("restore").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const form = e.currentTarget, button = form.querySelector(".btn");
-  formError(form, "");
-  button.disabled = true;
-  button.textContent = "Возвращаю…";
-  try {
-    let found;
-    try {
-      found = await findBackup({ password: form.password.value, baseUrl: BACKUP_URL, fetch: (...a) => fetch(...a) });
-    } catch {
-      return formError(form, "Нет связи с интернетом. Попробуйте ещё раз, когда он появится.");
-    }
-    if (!found.found) return formError(form, "Пароль не подошёл. Выберите в подсказке пароль для «Quick» и попробуйте ещё раз.");
-    if (found.unreadable) return formError(form, "Копию найти удалось, а прочитать — нет. Ничего не изменено.");
-    const local = (await store.current())?.text ?? "";
-    const hadSync = await store.getMeta("sync");
-    await store.setMeta("key", { ...found.keys, device: randomHex(4) });
-    if (blank(local) && blank(text.value)) {
-      await store.setMeta("sync", { lastServerKey: null, syncedText: "", dirty: false, lastOkAt: Date.now() });
-      await store.adoptRemote(found.text, local, found.key);
-      showSheet(found.text, true);
-    } else {
-      // Her phone still has text: keep it; the backup check keeps the other as a version.
-      if (!hadSync) await store.setMeta("sync", { lastServerKey: null, syncedText: "", dirty: true, lastOkAt: Date.now() });
-      showSheet(text.value, true);
-    }
-    startSync(await store.getMeta("key"));
-  } catch {
-    formError(form, "Не получилось. Попробуйте ещё раз.");
-  } finally {
-    button.disabled = false;
-    button.textContent = "Вернуть записи";
-  }
-});
+$("start-fresh").addEventListener("click", () => show("setup"));

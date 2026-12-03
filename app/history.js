@@ -1,17 +1,19 @@
 // history.html: every kept version, read-only, and «Вернуть эту версию».
-// Restoring only adds: the current text is kept as a version first (on the
-// phone), or stays in the copy as an older version (in the copy).
-// Not linked from the main screen.
+// Restoring only adds and goes through the normal paths: on the phone it is
+// an ordinary save (the current text kept as a version first) followed by an
+// ordinary upload; with only the copy, the old head is pinned before a big
+// cut. Opened from the app by holding the top arrow, or from the conflict line.
 
 import { BACKUP_URL } from "./config.js";
-import { Store, acquireEditorLock } from "./store.js";
-import { listBackup, putText } from "./sync.js";
+import { Store, acquireEditorLock, releaseEditorLock } from "./store.js";
+import { Sync, listBackup, restoreToCopy } from "./sync.js";
 import { open, deriveKeys } from "./crypto.js";
 
 const $ = (id) => document.getElementById(id);
 const store = new Store({ idb: indexedDB });
 const fetchFn = (...a) => fetch(...a);
 let keys = null;       // from this phone, or from the password typed here
+let phoneKeys = false; // true when this phone itself backs up with them
 let canRestoreHere = false;
 
 const KIND = {
@@ -22,6 +24,7 @@ const KIND = {
   outside: "Изменения из другого окна",
   remote: "До загрузки из копии",
   conflict: "Другая версия из копии",
+  head: "Сейчас в копии",
   copy: "Из копии",
   keep: "Из копии, перед удалением текста",
 };
@@ -60,12 +63,11 @@ async function showLocal() {
   const cur = await store.current();
   const versions = await store.listVersions();
   keys = (await store.getMeta("key")) ?? null;
+  phoneKeys = Boolean(keys);
   const sync = await store.getMeta("sync");
   if (keys) {
     $("status-copy").textContent = sync?.lastServerKey
       ? `Копия обновлялась ${when(sync.lastOkAt)}.` : "Копии в интернете ещё нет.";
-    $("look").href = `${BACKUP_URL}/v1/n/${keys.id}/look`;
-    $("status-look").hidden = false;
     const persisted = await navigator.storage?.persisted?.().catch(() => undefined);
     if (persisted !== undefined) {
       $("status-persist").textContent = persisted
@@ -94,9 +96,9 @@ async function showLocal() {
 async function showRemote() {
   const note = $("remote-note");
   if (!keys) { $("unlock").hidden = false; return; }
-  let versions;
+  let head, versions;
   try {
-    versions = await listBackup({ id: keys.id, baseUrl: BACKUP_URL, fetch: fetchFn });
+    ({ head, versions } = await listBackup({ id: keys.id, baseUrl: BACKUP_URL, fetch: fetchFn }));
   } catch {
     note.textContent = "Копию сейчас не открыть: нет связи с интернетом.";
     note.hidden = false;
@@ -105,10 +107,24 @@ async function showRemote() {
   if (!versions.length) { note.textContent = "В копии пока ничего нет."; note.hidden = false; return; }
   const list = $("remote-list");
   list.replaceChildren(...versions.map((v) => {
-    const kind = v.key.endsWith("-k") ? "keep" : "copy";
+    const kind = v.key === head ? "head" : v.keep ? "keep" : "copy";
     return row({ at: v.at, kind }, () => previewRemote(v, kind));
   }));
   list.hidden = false;
+  showEvidence();
+}
+
+// The evidence: the first bytes of the copy exactly as the server sends them.
+// Shown here, after unlocking, instead of a link with her id in it.
+async function showEvidence() {
+  try {
+    const res = await fetchFn(`${BACKUP_URL}/v1/n/${keys.id}`, { method: "GET", cache: "no-store" });
+    if (!res.ok) return;
+    const bytes = new Uint8Array(await res.arrayBuffer()).subarray(0, 132);
+    const b64 = btoa(String.fromCharCode(...bytes));
+    $("evidence-text").textContent = b64.match(/.{1,44}/g).join("\n") + "…";
+    $("evidence").hidden = false;
+  } catch { /* evidence is optional */ }
 }
 
 async function previewRemote(v, kind) {
@@ -131,7 +147,7 @@ $("unlock").addEventListener("submit", async (e) => {
   try {
     const k = await deriveKeys(form.password.value);
     keys = { ...k, device: "history" };
-    const versions = await listBackup({ id: keys.id, baseUrl: BACKUP_URL, fetch: fetchFn });
+    const { versions } = await listBackup({ id: keys.id, baseUrl: BACKUP_URL, fetch: fetchFn });
     if (!versions.length) {
       keys = null;
       err.textContent = "Пароль не подошёл. Выберите в подсказке пароль для «Quick» и попробуйте ещё раз.";
@@ -180,14 +196,15 @@ $("restore").addEventListener("click", async () => {
       if (!canRestoreHere) throw new Error("locked");
       await store.restoreVersion(shown.text);
       ok.textContent = "Готово: эта версия снова в заметке. То, что было в заметке, сохранено как версия.";
+      if (phoneKeys) await uploadFromPhone(ok);
     } else {
       // Only the copy is here (e.g. opened in Safari): add it to the copy as
       // the newest version. The phone takes it at its next launch and keeps
       // its own text as a version.
-      const head = (await listBackup({ id: keys.id, baseUrl: BACKUP_URL, fetch: fetchFn }))[0]?.key;
-      await putText({ keys, base: `${BACKUP_URL}/v1/n/${keys.id}`, fetch: fetchFn, now: Date.now(),
-        text: shown.text, parentKey: head });
-      ok.textContent = "Готово: эта версия теперь последняя в копии, прежняя тоже осталась. Quick на телефоне возьмёт её, когда его откроют.";
+      const r = await restoreToCopy({ keys, baseUrl: BACKUP_URL, fetch: fetchFn, now: Date.now(), text: shown.text });
+      ok.textContent = r.conflict
+        ? "Готово, но копию в эту минуту изменили с другого устройства. Обе версии остались в копии."
+        : "Готово: эта версия теперь последняя в копии, прежняя тоже осталась. Quick на телефоне возьмёт её, когда его откроют.";
     }
     ok.hidden = false;
     btn.hidden = true;
@@ -199,6 +216,20 @@ $("restore").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
+
+// The ordinary upload after a restore on the phone: pinned before a big cut,
+// conflicts kept as versions. If it fails, Quick uploads at its next launch.
+async function uploadFromPhone(ok) {
+  const clock = { now: () => Date.now(), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (t) => clearTimeout(t) };
+  const sync = new Sync({ store, keys, baseUrl: BACKUP_URL, fetch: fetchFn, clock,
+    onNotice: (what) => { if (what === "conflict") ok.textContent += " В копии нашлась ещё одна версия — она тоже сохранена."; } });
+  await sync.upload().catch(() => {});
+}
+
+// Going back to the note: let it take the editor lock, even if this page
+// stays in the back-forward cache; coming back here starts afresh.
+addEventListener("pagehide", releaseEditorLock);
+addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
 let localReady = false;
 showLocal().then((r) => { localReady = Boolean(r); return showRemote(); });
