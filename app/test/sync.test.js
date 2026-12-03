@@ -622,14 +622,65 @@ test("a conflict reported by a PUT is never dropped: kept later if its text cann
     return real(url, init);
   };
   await a.sync.upload();
-  const pending = (await a.store.getMeta("sync")).pendingConflict;
-  assert.ok(pending);
+  const pending = (await a.store.getMeta("sync")).pendingConflicts;
+  assert.equal(pending.length, 1);
   assert.equal((await a.store.listVersions()).find((v) => v.kind === "conflict"), undefined);
   a.sync.fetch = real;
   await a.sync.check();
   assert.equal((await a.store.listVersions()).find((v) => v.kind === "conflict").text, "Б от другого телефона");
-  assert.equal((await a.store.getMeta("sync")).pendingConflict, null);
+  assert.deepEqual((await a.store.getMeta("sync")).pendingConflicts, []);
   assert.ok(a.notices.includes("conflict"));
+});
+
+test("two conflicts in a row whose texts cannot be read: both stay queued, survive a relaunch, are kept and pinned", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const a = await phone(w, clock, { text: "А" });
+  await a.sync.upload();
+  const b = await phone(w, clock);
+  const real = w.fetch;
+  const offlineReads = async (url, init) => {
+    if (url.includes("/v/")) throw new TypeError("Failed to fetch");
+    return real(url, init);
+  };
+  a.sync.fetch = offlineReads;
+  // First conflict: the other phone wrote a long text; ours cuts it down.
+  await b.store.save("первый длинный текст с другого телефона");
+  await b.sync.upload({ force: true, parent: w.head(a.keys.id) });
+  clock.t += MIN;
+  await a.store.save("А2");
+  await a.sync.upload();
+  // Second conflict, before the first text could be read.
+  await b.store.save("второй длинный текст с другого телефона, ещё длиннее");
+  await b.sync.upload({ force: true, parent: w.head(a.keys.id) });
+  clock.t += MIN;
+  await a.store.save("А3");
+  await a.sync.upload();
+  const queued = (await a.store.getMeta("sync")).pendingConflicts;
+  assert.equal(queued.length, 2);
+  assert.deepEqual(queued.map((c) => c.uploaded), [{ length: 2, blank: false }, { length: 2, blank: false }]);
+  assert.equal((await a.store.listVersions()).filter((v) => v.kind === "conflict").length, 0);
+  // Relaunch: a new Sync over the same storage, online again.
+  const pinsBefore = w.puts().filter((r) => r.headers["quick-keep"] === "1").length;
+  const again = new Sync({ store: a.store, keys: a.keys, baseUrl: BASE, fetch: real, clock, onNotice: () => {} });
+  await again.check();
+  const kept = (await a.store.listVersions()).filter((v) => v.kind === "conflict").map((v) => v.text).sort();
+  assert.deepEqual(kept, ["второй длинный текст с другого телефона, ещё длиннее", "первый длинный текст с другого телефона"]);
+  const pins = await Promise.all(w.puts().filter((r) => r.headers["quick-keep"] === "1").slice(pinsBefore).map((r) => decryptPut(a.keys, r)));
+  assert.deepEqual(pins.sort(), kept);
+  assert.deepEqual((await a.store.getMeta("sync")).pendingConflicts, []);
+});
+
+test("a conflict queued by an older build (pendingConflict) is still kept", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const b = await phone(w, clock, { text: "текст другого телефона" });
+  await b.sync.upload();
+  const key = w.head(b.keys.id);
+  const a = await phone(w, clock, { text: "моё", sync: { lastServerKey: key, syncedText: "моё", syncedAt: 1, dirty: false, pendingConflict: key } });
+  await a.sync.check();
+  assert.equal((await a.store.listVersions()).find((v) => v.kind === "conflict")?.text, "текст другого телефона");
+  const sync = await a.store.getMeta("sync");
+  assert.equal(sync.pendingConflict, null);
+  assert.deepEqual(sync.pendingConflicts, []);
 });
 
 test("a race where ours empties the other phone's text pins the other text too", async () => {

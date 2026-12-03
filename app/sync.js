@@ -3,6 +3,7 @@
 // adoptRemote() and recoverCurrent(), and only when nothing local is lost.
 
 import { seal, open, deriveKeys } from "./crypto.js";
+import { pendingConflicts } from "./store.js";
 
 export const DEBOUNCE = 2_000;
 export const MAX_WAIT = 20_000;
@@ -79,7 +80,7 @@ export class Sync {
     }
     const head = res.ok ? res.headers.get("Quick-Key") : null;
     const sync = (await this.store.getMeta("sync")) ?? {};
-    if (sync.pendingConflict) await this.#keepOther(sync.pendingConflict);
+    for (const c of pendingConflicts(sync)) await this.#keepOther(c);
     const cur = await this.store.current();
     if (cur === undefined) return this.#recover(sync, payload);
     const local = cur.text;
@@ -160,11 +161,13 @@ export class Sync {
         this.pinned = prev;
       }
       const result = await this.#put(text, { parent: parent ?? sync.lastServerKey, keepalive, savedAt });
-      await this.store.markSynced(text, result.key, savedAt, result.conflict ? result.prevHead : null);
+      const other = result.conflict && result.prevHead
+        ? { key: result.prevHead, uploaded: { length: text.length, blank: blank(text) } } : null;
+      await this.store.markSynced(text, result.key, savedAt, other);
       this.backoff = 0;
       this.refused = null;
       this.onNotice("ok");
-      if (result.conflict && result.prevHead) await this.#keepOther(result.prevHead, text);
+      if (other) await this.#keepOther(other);
     } catch (e) {
       if (e.permanent) this.refused = text;
       throw e;
@@ -176,9 +179,11 @@ export class Sync {
   }
 
   // A normal PUT replaced another head (a conflict): keep that text here too,
-  // and pin it if ours cut it down. Until its text is fetched, its key stays
-  // in sync.pendingConflict and is tried again at the next check.
-  async #keepOther(key, uploaded) {
+  // and pin it if ours cut it down. Every such key waits in the persistent
+  // queue (store.js pendingConflicts) with the size of the text that replaced
+  // it, so the pin decision survives a relaunch; each check tries them again.
+  // Only the key whose text is now kept here (or is gone) leaves the queue.
+  async #keepOther({ key, uploaded }) {
     let res;
     try {
       res = await this.fetch(`${this.base}/v/${key}`, { method: "GET" });
@@ -187,15 +192,20 @@ export class Sync {
     }
     if (!res.ok && res.status !== 404) return;
     try {
-      const text = res.ok ? (await open(this.keys.encKey, this.keys.id, await res.arrayBuffer())).text : undefined;
+      const payload = res.ok ? await open(this.keys.encKey, this.keys.id, await res.arrayBuffer()) : null;
+      const text = payload?.text;
       const local = (await this.store.current())?.text ?? "";
-      if (text !== undefined && uploaded !== undefined && bigCut(text, uploaded)) {
-        await this.#put(text, { keep: true, savedAt: this.clock.now() });
+      // Unknown (queued by an older build): judge by the note as it is now.
+      const cut = uploaded ? !blank(text) && (uploaded.blank || uploaded.length * 2 < text.length) : bigCut(text, local);
+      if (text !== undefined && cut) {
+        // Sealed with its own savedAt, so a pin never looks newer than it was.
+        const at = typeof payload.savedAt === "number" ? payload.savedAt : this.clock.now();
+        await this.#put(text, { keep: true, savedAt: at });
       }
       const differs = text !== undefined && text !== local;
-      await this.store.settleConflict(differs ? text : undefined); // gone or unreadable: nothing to keep
+      await this.store.settleConflict(key, differs ? text : undefined); // gone: nothing to keep
       if (differs) this.onNotice("conflict");
-    } catch { /* stays pending */ }
+    } catch { /* unreadable, or the pin failed: stays queued */ }
   }
 
   #failed(again, slot = "retry") {

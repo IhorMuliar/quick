@@ -266,12 +266,16 @@ test("recoverCurrent writes the note back only while it is missing, never blank"
   assert.equal((await store.current()).text, "вернула");
 });
 
-test("settleConflict keeps the other text and clears the reminder together", async () => {
+test("settleConflict keeps the other text and takes only that key off the queue, together", async () => {
   const { store } = await withNote("моё");
-  await store.setMeta("sync", { pendingConflict: "k9" });
-  await store.settleConflict("чужое");
+  await store.setMeta("sync", { pendingConflict: "k9", pendingConflicts: [{ key: "k8", uploaded: { length: 3, blank: false } }] });
+  await store.markSynced("моё", "k10", 5, { key: "k7", uploaded: { length: 3, blank: false } });
+  assert.deepEqual((await store.getMeta("sync")).pendingConflicts.map((c) => c.key), ["k9", "k8", "k7"]);
+  await store.settleConflict("k8", "чужое");
   assert.equal((await ofKind(store, "conflict"))[0].text, "чужое");
-  assert.equal((await store.getMeta("sync")).pendingConflict, null);
+  const sync = await store.getMeta("sync");
+  assert.equal(sync.pendingConflict, null);
+  assert.deepEqual(sync.pendingConflicts.map((c) => c.key), ["k9", "k7"]);
 });
 
 // ---------- leaving the editor ----------

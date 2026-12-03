@@ -18,6 +18,17 @@ const later = (a, b) => Math.max(a ?? 0, b ?? 0);
 const kindRange = (kind) => IDBKeyRange.bound([kind, -Infinity], [kind, Infinity]);
 const dayOf = (ms) => new Date(ms).toDateString(); // local calendar day
 
+// Conflicts the Worker reported whose text is not kept here yet, oldest
+// first: [{ key, uploaded: { length, blank } }]. `uploaded` describes the
+// text whose PUT replaced that head, so the pin decision (did ours cut it
+// down?) survives a relaunch. Older builds kept one key in `pendingConflict`.
+export function pendingConflicts(sync) {
+  const queue = [...(sync?.pendingConflicts ?? [])];
+  const legacy = sync?.pendingConflict;
+  if (legacy && !queue.some((c) => c.key === legacy)) queue.unshift({ key: legacy, uploaded: null });
+  return queue;
+}
+
 // Promise for one IDBRequest.
 export const req = (r) => new Promise((resolve, reject) => {
   r.onsuccess = () => resolve(r.result);
@@ -211,7 +222,7 @@ export class Store {
     const now = this.now();
     const cur = await req(tx.objectStore("note").get("current"));
     const local = cur?.text ?? "";
-    let sync = { lastServerKey: null, syncedText: "", syncedAt: null, dirty: !blank(local), lastOkAt: now, pendingConflict: null };
+    let sync = { lastServerKey: null, syncedText: "", syncedAt: null, dirty: !blank(local), lastOkAt: now, pendingConflicts: [] };
     let text = local, conflict = false;
     if (remote) {
       sync = { ...sync, lastServerKey: remote.key, syncedText: remote.text, syncedAt: remote.savedAt ?? null, dirty: false };
@@ -235,13 +246,16 @@ export class Store {
     await done(tx);
   }
 
-  // The Worker reported a conflict and its text has been fetched: keep the
-  // text (unless undefined) and clear the reminder, together.
-  async settleConflict(text) {
+  // The Worker reported a conflict and the text at `key` has been fetched:
+  // keep the text (unless undefined: gone, or the same as the note) and take
+  // only that key off the queue, together. Other pending keys stay.
+  async settleConflict(key, text) {
     const tx = this.#tx(["versions", "meta"]);
     if (text !== undefined) tx.objectStore("versions").add({ at: this.now(), kind: "conflict", text });
     const meta = tx.objectStore("meta");
-    meta.put({ ...(await req(meta.get("sync"))), pendingConflict: null }, "sync");
+    const sync = await req(meta.get("sync"));
+    meta.put({ ...sync, pendingConflict: null,
+      pendingConflicts: pendingConflicts(sync).filter((c) => c.key !== key) }, "sync");
     await done(tx);
   }
 
@@ -268,16 +282,17 @@ export class Store {
   }
 
   // After an upload of `text` as `serverKey` (sealed with `savedAt`): still
-  // dirty if she typed since. `conflictKey`: the other head the Worker
-  // reported, remembered until its text is kept here.
-  async markSynced(text, serverKey, savedAt, conflictKey) {
+  // dirty if she typed since. `conflict` ({ key, uploaded }): the other head
+  // the Worker reported, queued until its text is kept here.
+  async markSynced(text, serverKey, savedAt, conflict) {
     const tx = this.#tx(["note", "meta"]);
     const cur = await req(tx.objectStore("note").get("current"));
     const meta = tx.objectStore("meta");
     const sync = await req(meta.get("sync"));
+    const queue = pendingConflicts(sync);
+    if (conflict && !queue.some((c) => c.key === conflict.key)) queue.push(conflict);
     meta.put({ ...sync, lastServerKey: serverKey, syncedText: text, syncedAt: later(sync?.syncedAt, savedAt),
-      dirty: (cur?.text ?? "") !== text, lastOkAt: this.now(),
-      pendingConflict: conflictKey ?? sync?.pendingConflict ?? null }, "sync");
+      dirty: (cur?.text ?? "") !== text, lastOkAt: this.now(), pendingConflict: null, pendingConflicts: queue }, "sync");
     await done(tx);
   }
 
