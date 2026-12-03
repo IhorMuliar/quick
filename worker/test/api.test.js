@@ -235,17 +235,28 @@ describe("CORS", () => {
     const id = newId();
     const pre = await call(`/v1/n/${id}`, { method: "OPTIONS" });
     expect(pre.status).toBe(204);
-    expect(pre.headers.get("Access-Control-Allow-Origin")).toBe("https://ihormuliar.github.io");
+    expect(pre.headers.get("Access-Control-Allow-Origin")).toBe("https://quick.oakline.me");
     expect(pre.headers.get("Access-Control-Allow-Methods")).toBe("GET, PUT");
     expect(pre.headers.get("Access-Control-Allow-Headers")).toContain("Quick-Parent");
     const res = await put(id, newToken());
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://ihormuliar.github.io");
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://quick.oakline.me");
     expect(res.headers.get("Access-Control-Expose-Headers")).toBe("Quick-Key");
   });
 
   it("refuses other origins with 403 and no CORS headers, and they cannot write", async () => {
     const id = newId();
-    for (const origin of ["https://evil.example", "https://ihormuliar.github.io.evil.example", "http://ihormuliar.github.io", "null", "http://localhost:5173"]) {
+    const others = [
+      "https://ihormuliar.github.io", // the old shared Pages origin
+      "https://evil.github.io",
+      "https://quick.oakline.me.evil.example",
+      "https://evil.quick.oakline.me",
+      "http://quick.oakline.me",
+      "https://quick.oakline.me:8443",
+      "https://evil.example",
+      "null",
+      "http://localhost:5173",
+    ];
+    for (const origin of others) {
       const res = await put(id, newToken(), { origin });
       expect(res.status).toBe(403);
       expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();

@@ -6,7 +6,9 @@
 // There is no console.* call in this file, and observability is off in
 // wrangler.toml. Design: ../docs/storage-design.md, section 3.
 
-const APP_ORIGIN = "https://ihormuliar.github.io";
+// The only origin allowed to call this Worker from a browser. The app has its
+// own origin: a shared github.io origin would let any other Pages site read it.
+const APP_ORIGIN = "https://quick.oakline.me";
 const MAX_BODY = 8 * 1024 * 1024; // larger bodies get 413
 const MIN_PADDED = 16 * 1024; // plaintext is padded to max(16 KiB, next power of two)
 const OVERHEAD = 1 + 12 + 16; // version byte + IV + GCM tag
