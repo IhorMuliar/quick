@@ -5,16 +5,25 @@
 export const DB_NAME = "quick";
 export const MINUTE = 60_000;
 const VERSION_GAP = 5 * MINUTE;
-const KEEP = { version: 100, daily: 30 };
+// Per prunable kind: how many to keep at most, and how many always stay.
+// `recovery` (full-note copies from wipe recovery, deduplicated) is bounded
+// only by the size budget, and its newest 3 always stay.
+const KEEP = { version: 100, daily: 30, recovery: Infinity };
 // Local history budget per kind, in characters: beyond it the oldest go,
-// but never the newest KEEP_ALWAYS. Only `version` and `daily` are pruned.
+// but never the newest KEEP_ALWAYS (RECOVERY_ALWAYS for `recovery`). Only
+// `version`, `daily` and `recovery` are pruned.
 export const SIZE_BUDGET = 4_000_000;
 export const KEEP_ALWAYS = 5;
+export const RECOVERY_ALWAYS = 3;
+const ALWAYS = { version: KEEP_ALWAYS, daily: KEEP_ALWAYS, recovery: RECOVERY_ALWAYS };
 // Writes to the note itself ask for a flush to disk before they count as done.
 const STRICT = { durability: "strict" };
 
 const blank = (t) => !t || t.trim() === "";
-const later = (a, b) => Math.max(a ?? 0, b ?? 0);
+// The greater of two sealed savedAts. Unknown (not a number) is never
+// turned into 0: it stays unknown unless the other one is known.
+const known = (x) => typeof x === "number" && Number.isFinite(x);
+const later = (a, b) => (known(a) && known(b) ? Math.max(a, b) : known(a) ? a : known(b) ? b : null);
 const kindRange = (kind) => IDBKeyRange.bound([kind, -Infinity], [kind, Infinity]);
 const dayOf = (ms) => new Date(ms).toDateString(); // local calendar day
 
@@ -68,10 +77,16 @@ function newestOf(versions, kind) {
 }
 
 // Add a version unless the newest one of its kind is the same text (the same
-// conflict reported twice is kept once). Inside the caller's transaction.
+// conflict reported twice is kept once); a `recovery` text is not added if
+// any recovery copy already holds it. Inside the caller's transaction.
+// True if it was added.
 async function addOnce(versions, kind, text, at) {
-  if ((await newestOf(versions, kind))?.text === text) return;
+  if (kind === "recovery") {
+    const all = await req(versions.index("kindAt").getAll(kindRange(kind)));
+    if (all.some((v) => v.text === text)) return false;
+  } else if ((await newestOf(versions, kind))?.text === text) return false;
   versions.add({ at, kind, text });
+  return true;
 }
 
 export class Store {
@@ -206,14 +221,17 @@ export class Store {
   // versions in the same transaction. Throws "changed" if a save got there first.
   async recoverCurrent(text, syncPatch, keep = []) {
     if (blank(text)) throw new Error("blank");
-    await this.#write(["note", "versions", "meta"], async (tx) => {
+    const added = await this.#write(["note", "versions", "meta"], async (tx) => {
       if (await req(tx.objectStore("note").get("current")) !== undefined) throw new Error("changed");
-      for (const k of keep) await addOnce(tx.objectStore("versions"), k.kind, k.text, this.now());
+      const added = [];
+      for (const k of keep) if (await addOnce(tx.objectStore("versions"), k.kind, k.text, this.now())) added.push(k.kind);
       tx.objectStore("note").put({ text, savedAt: this.now() }, "current");
       const meta = tx.objectStore("meta");
       meta.put({ ...(await req(meta.get("sync"))), ...syncPatch }, "sync");
+      return added;
     });
     this.baseline = text;
+    await this.#pruneAfter(added);
   }
 
   // Setup and restore: the key, the sync state and (if a copy was found) its
@@ -279,12 +297,15 @@ export class Store {
   }
 
   // Keep a text as a version without touching the note (e.g. `conflict`).
-  // A `conflict` or `recovery` text already newest of its kind is not added twice.
+  // A `conflict` text already newest of its kind, or a `recovery` text
+  // already kept, is not added twice. A new `recovery` copy prunes that kind.
   async addVersion(kind, text) {
     const tx = this.#tx(["versions"]);
-    if (kind === "conflict" || kind === "recovery") await addOnce(tx.objectStore("versions"), kind, text, this.now());
+    let added = true;
+    if (kind === "conflict" || kind === "recovery") added = await addOnce(tx.objectStore("versions"), kind, text, this.now());
     else tx.objectStore("versions").add({ at: this.now(), kind, text });
     await done(tx);
+    if (added && kind === "recovery") await this.#pruneAfter([kind]);
   }
 
   // The Worker reported a conflict and the text at `key` has been fetched:
@@ -345,7 +366,7 @@ export class Store {
 
   // The only delete in the app. Walking newest first, it keeps the newest
   // KEEP[kind] of one kind, and of those only as many as fit SIZE_BUDGET,
-  // but always the newest KEEP_ALWAYS. Does nothing while any of them is
+  // but always the newest ALWAYS[kind]. Does nothing while any of them is
   // dated in the future.
   async prune(kind) {
     const tx = this.#tx(["versions"]);
@@ -359,7 +380,7 @@ export class Store {
           const c = r.result;
           if (!c) return resolve();
           size += c.value.text.length;
-          if (i >= KEEP[kind] || (i >= KEEP_ALWAYS && size > SIZE_BUDGET)) c.delete();
+          if (i >= KEEP[kind] || (i >= ALWAYS[kind] && size > SIZE_BUDGET)) c.delete();
           i++;
           c.continue();
         };

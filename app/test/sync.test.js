@@ -1041,3 +1041,26 @@ test("setup's late lookup finds versions it cannot read: still a copy, nothing i
   assert.ok(w.log.filter((q) => q.url.endsWith("/list")).length >= 3, "the lookup is tried again");
   assert.equal((await p.store.current()).text, "набрано без связи");
 });
+
+test("an unknown syncedAt stays unknown through an unchanged-head check, so a later wipe takes no replayed head", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p0 = await phone(w, clock, { text: "старое" });
+  await p0.sync.upload();
+  const old = w.head(p0.keys.id);
+  clock.t += MIN;
+  const idb = freshIdb();
+  const first = await phone(w, clock, { text: "мои записи", idb });
+  await first.sync.upload();
+  const { syncedAt, ...rest } = await first.store.getMeta("sync");
+  assert.equal(typeof syncedAt, "number");
+  const p = await phone(w, clock, { idb, sync: { ...rest, syncedAt: null } }); // synced without a known savedAt
+  await p.sync.check();                                                       // the head is unchanged
+  assert.equal((await p.store.getMeta("sync")).syncedAt, null, "unknown is not 0");
+  await deleteCurrent(idb);
+  clock.t += MIN;
+  w.replayAsHead(p.keys.id, old);
+  const again = await phone(w, clock, { idb, sync: await p.store.getMeta("sync") });
+  await again.sync.check();
+  assert.equal((await again.store.current()).text, "мои записи");
+  assert.deepEqual(await kept(again.store, "conflict"), ["старое"]);
+});

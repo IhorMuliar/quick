@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { IDBObjectStore } from "fake-indexeddb";
-import { Store, SaveQueue, acquireEditorLock, releaseEditorLock, openDB, req, SIZE_BUDGET, KEEP_ALWAYS } from "../store.js";
+import { Store, SaveQueue, acquireEditorLock, releaseEditorLock, openDB, req, SIZE_BUDGET, KEEP_ALWAYS, RECOVERY_ALWAYS } from "../store.js";
 import { freshIdb, loadedStore, dump, Clock, MIN, fakeLocks, settle } from "./helpers.js";
 
 const kinds = async (store) => (await store.listVersions()).map((v) => v.kind).sort();
@@ -409,6 +409,37 @@ test("prune also keeps local history within a size budget, but never the newest 
   for (let i = 0; i < 20; i++) { small.clock.t += 1; await small.store.addVersion("version", `${i}`.padEnd(SIZE_BUDGET / 10, "я")); }
   await small.store.prune("version");
   assert.equal((await ofKind(small.store, "version")).length, 10); // the newest ten fit the budget
+});
+
+test("recovery copies from repeated wipes: each text kept once, bounded by the size budget, newest 3 always kept", async () => {
+  const { store, clock, idb } = await loadedStore();
+  const wipe = async () => {
+    const db = await openDB(idb);
+    const tx = db.transaction("note", "readwrite");
+    tx.objectStore("note").delete("current");
+    await new Promise((r) => { tx.oncomplete = r; });
+    db.close();
+  };
+  for (const t of ["А", "Б", "А", "Б", "А"]) {
+    clock.t += 1;
+    await store.recoverCurrent("заметка", {}, [{ kind: "recovery", text: t }]);
+    await wipe();
+  }
+  assert.deepEqual((await ofKind(store, "recovery")).map((v) => v.text).sort(), ["А", "Б"]);
+  await store.addVersion("recovery", "Б");
+  assert.equal((await ofKind(store, "recovery")).length, 2);
+  // Big full-note copies count in the budget: the oldest go, never the newest 3.
+  assert.equal(RECOVERY_ALWAYS, 3);
+  const big = "я".repeat(Math.ceil(SIZE_BUDGET / 3));
+  for (let i = 0; i < 5; i++) {
+    clock.t += 1;
+    await store.recoverCurrent("заметка", {}, [{ kind: "recovery", text: `${i}${big}` }]);
+    await wipe();
+  }
+  assert.deepEqual((await ofKind(store, "recovery")).map((v) => v.text[0]), ["4", "3", "2"]);
+  const small = await loadedStore();
+  for (let i = 0; i < 12; i++) { small.clock.t += 1; await small.store.addVersion("recovery", `${i}`.padEnd(SIZE_BUDGET / 10, "я")); }
+  assert.equal((await ofKind(small.store, "recovery")).length, 10); // the newest ten fit the budget
 });
 
 test("prune is skipped while any version is future-dated", async () => {
