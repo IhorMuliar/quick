@@ -21,7 +21,8 @@ describe("write and read", () => {
     expect(new Uint8Array(await byKey.arrayBuffer())).toEqual(body);
 
     const list = await (await call(`/v1/n/${id}/list`)).json();
-    expect(list).toEqual({ head: key, versions: [{ key, at: T0, size: body.length, keep: false }] });
+    expect(list).toEqual({ head: key, versions: [{ key, at: T0, size: body.length, keep: false, pinned: false }] });
+    expect(head.headers.get("Quick-Fallback")).toBeNull();
 
     const look = await call(`/v1/n/${id}/look`, { origin: null });
     expect(look.status).toBe(200);
@@ -120,6 +121,45 @@ describe("pinned versions (Quick-Keep: 1)", () => {
     // The next normal save still descends from a, not from the pin.
     const b = await (await put(id, token, { parent: a.key, now: T0 + 2 })).json();
     expect(b).toMatchObject({ prevHead: a.key, conflict: false });
+  });
+
+  it("a chain of only pins is found: GET serves the newest pin marked Quick-Fallback, /list shows them", async () => {
+    const id = newId();
+    const token = newToken();
+    const older = await (await put(id, token, { keep: "1", body: envelope(16384, 1), now: T0 })).json();
+    const newest = await (await put(id, token, { keep: "1", body: envelope(16384, 2), now: T0 + 1 })).json();
+
+    const res = await call(`/v1/n/${id}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Quick-Key")).toBe(newest.key);
+    expect(res.headers.get("Quick-Fallback")).toBe("1");
+    expect(new Uint8Array(await res.arrayBuffer())[1]).toBe(2);
+    const look = await call(`/v1/n/${id}/look`);
+    expect([look.status, look.headers.get("Quick-Key"), look.headers.get("Quick-Fallback")]).toEqual([200, newest.key, "1"]);
+
+    const list = await (await call(`/v1/n/${id}/list`)).json();
+    expect(list.head).toBeNull();
+    expect(list.versions.map((v) => [v.key, v.keep, v.pinned])).toEqual([[newest.key, true, true], [older.key, true, true]]);
+
+    // Writing on top of the pin it was shown is not a conflict: no head was replaced.
+    const b = await (await put(id, token, { parent: newest.key, now: T0 + 2 })).json();
+    expect(b).toEqual({ key: b.key, prevHead: null, conflict: false });
+    const after = await call(`/v1/n/${id}`);
+    expect([after.headers.get("Quick-Key"), after.headers.get("Quick-Fallback")]).toEqual([b.key, null]);
+  });
+
+  it("a head pointer naming a missing version falls back to the newest unpinned version, then pins", async () => {
+    const id = newId();
+    const plain = await seedVersion(id, T0 - 3000);
+    const pin = await seedVersion(id, T0 - 1000, true);
+    await env.BUCKET.put(`n/${id}/head`, "8000000000000-0123456789abcdef"); // never produced by put/prune
+    let res = await call(`/v1/n/${id}`);
+    expect([res.status, res.headers.get("Quick-Key"), res.headers.get("Quick-Fallback")]).toEqual([200, plain, "1"]);
+    await env.BUCKET.delete(`n/${id}/v/${plain}`);
+    res = await call(`/v1/n/${id}`);
+    expect([res.status, res.headers.get("Quick-Key"), res.headers.get("Quick-Fallback")]).toEqual([200, pin, "1"]);
+    await env.BUCKET.delete(`n/${id}/v/${pin}`);
+    expect((await call(`/v1/n/${id}`)).status).toBe(404);
   });
 
   it("a pin from another device does not hide that device's conflict", async () => {
@@ -240,7 +280,7 @@ describe("CORS", () => {
     expect(pre.headers.get("Access-Control-Allow-Headers")).toContain("Quick-Parent");
     const res = await put(id, newToken());
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe("https://quick.oakline.me");
-    expect(res.headers.get("Access-Control-Expose-Headers")).toBe("Quick-Key");
+    expect(res.headers.get("Access-Control-Expose-Headers")).toBe("Quick-Key, Quick-Fallback");
   });
 
   it("refuses other origins with 403 and no CORS headers, and they cannot write", async () => {

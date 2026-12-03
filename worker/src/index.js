@@ -72,7 +72,7 @@ function respond(origin, body, status, headers = {}) {
   });
   if (origin) {
     h.set("Access-Control-Allow-Origin", origin);
-    h.set("Access-Control-Expose-Headers", "Quick-Key");
+    h.set("Access-Control-Expose-Headers", "Quick-Key, Quick-Fallback");
   }
   return new Response(body, { status, headers: h });
 }
@@ -91,12 +91,33 @@ const json = (value) => JSON.stringify(value);
 // ---- Reads: anyone holding the id may read the ciphertext. ----
 
 async function read(env, id, key, look, reply) {
-  key ??= (await readHead(env, id)).key;
-  const object = key && (await env.BUCKET.get(`n/${id}/v/${key}`));
+  let object = null;
+  const headers = {};
+  if (key !== undefined) {
+    object = await env.BUCKET.get(`n/${id}/v/${key}`);
+  } else {
+    key = (await readHead(env, id)).key;
+    object = key && (await env.BUCKET.get(`n/${id}/v/${key}`));
+    if (!object) {
+      // No readable head (only pins so far, or a head pointer that names a
+      // missing version, which put and prune never produce): serve the newest
+      // unpinned version, else the newest pin, and say it is not the head.
+      const all = await listVersions(env, id);
+      for (const v of [...all.filter((v) => !v.keep), ...all.filter((v) => v.keep)]) {
+        object = await env.BUCKET.get(`n/${id}/v/${v.key}`);
+        if (object) {
+          key = v.key;
+          headers["Quick-Fallback"] = "1";
+          break;
+        }
+      }
+    }
+  }
   if (!object) return reply("Not found\n", 404);
+  headers["Quick-Key"] = key;
   const bytes = new Uint8Array(await object.arrayBuffer());
-  if (look) return reply(base64(bytes) + "\n", 200, { "Quick-Key": key });
-  return reply(bytes, 200, { "Content-Type": "application/octet-stream", "Quick-Key": key });
+  if (look) return reply(base64(bytes) + "\n", 200, headers);
+  return reply(bytes, 200, { "Content-Type": "application/octet-stream", ...headers });
 }
 
 // Versions of one id, newest first (names sort newest first by construction).
@@ -111,7 +132,8 @@ async function listVersions(env, id, limit = Infinity) {
       const name = object.key.slice(prefix.length);
       const m = KEY_RE.exec(name);
       if (!m) continue;
-      out.push({ key: name, at: MAX_MS - Number(m[1]), size: object.size, keep: m[3] === "-k" });
+      const pinned = m[3] === "-k";
+      out.push({ key: name, at: MAX_MS - Number(m[1]), size: object.size, keep: pinned, pinned });
       if (out.length >= limit) return out;
     }
     cursor = page.truncated ? page.cursor : undefined;
@@ -186,7 +208,9 @@ async function put(request, env, id, ip, now, reply) {
   } catch {
     // The write succeeded; a failed prune only means more copies are kept.
   }
-  const result = pinned ? { key, pinned: true } : { key, prevHead, conflict: parent !== (prevHead ?? "") };
+  // A conflict means this write replaced a head the phone had not seen; with
+  // no head before it (a new id, or only pins) there is nothing to keep.
+  const result = pinned ? { key, pinned: true } : { key, prevHead, conflict: prevHead !== null && parent !== prevHead };
   return reply(json(result), 201, JSON_TYPE);
 }
 
