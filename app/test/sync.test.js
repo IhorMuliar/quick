@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Sync, findBackup, behindDays, launchMode, keyTime, DEBOUNCE, MAX_WAIT, MAX_BACKOFF, NOTICE_AFTER } from "../sync.js";
+import { Sync, findBackup, connect, restoreToCopy, listBackup, behindDays, launchMode, keyTime, isNewer,
+  DEBOUNCE, MAX_WAIT, MAX_BACKOFF, NOTICE_AFTER } from "../sync.js";
 import { open, seal } from "../crypto.js";
 import { Store } from "../store.js";
-import { loadedStore, freshIdb, mockWorker, testKeys, Clock, BASE, MIN, settle } from "./helpers.js";
+import { loadedStore, freshIdb, mockWorker, testKeys, dump, Clock, BASE, MIN, settle } from "./helpers.js";
+import { openDB } from "../store.js";
 
 const PW = "test password, long enough!";
 
@@ -277,7 +279,7 @@ test("Quick-Keep: also before halving, but not for small cuts", async () => {
 
 test("restore: 404 is reported and never creates anything", async () => {
   const clock = new Clock(), w = mockWorker(clock);
-  const r = await findBackup({ password: "never used password!!", baseUrl: BASE, fetch: w.fetch, iterations: 1000 });
+  const r = await findBackup({ keys: await testKeys("never used password!!"), baseUrl: BASE, fetch: w.fetch });
   assert.equal(r.found, false);
   assert.equal(w.puts().length, 0);
 });
@@ -286,10 +288,9 @@ test("restore: finds and decrypts the newest version", async () => {
   const clock = new Clock(), w = mockWorker(clock);
   const p = await phone(w, clock, { text: "мои записи" });
   await p.sync.upload();
-  const r = await findBackup({ password: PW, baseUrl: BASE, fetch: w.fetch, iterations: 1000 });
+  const r = await findBackup({ keys: await testKeys(PW), baseUrl: BASE, fetch: w.fetch });
   assert.equal(r.found, true);
   assert.equal(r.text, "мои записи");
-  assert.equal(r.keys.id, p.keys.id);
 });
 
 test("restore: an unreadable head falls back to an older version", async () => {
@@ -302,7 +303,7 @@ test("restore: an unreadable head falls back to an older version", async () => {
   const head = w.versions(p.keys.id)[0];
   w.notes.get(p.keys.id).versions.get(head)[40] ^= 1; // damage it
   const puts = w.puts().length;
-  const r = await findBackup({ password: PW, baseUrl: BASE, fetch: w.fetch, iterations: 1000 });
+  const r = await findBackup({ keys: await testKeys(PW), baseUrl: BASE, fetch: w.fetch });
   assert.equal(r.text, "старая, но целая");
   assert.notEqual(r.key, head);
   assert.equal(w.puts().length, puts); // restoring only reads
@@ -326,9 +327,11 @@ test("key loss: editing continues, backup pauses; re-entering the password keeps
   const before = w.log.length;
   await store.save("до потери ключа, и после");
   assert.equal(w.log.length, before);
-  // She re-enters the password.
-  const r = await findBackup({ password: PW, baseUrl: BASE, fetch: w.fetch, iterations: 1000 });
-  await store.setMeta("key", { ...r.keys, device: "dev1" });
+  // She re-enters the password: the copy is found, her newer text stays.
+  const r = await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "dev1", iterations: 1000 });
+  assert.equal(r.result, "restored");
+  assert.equal(r.text, "до потери ключа, и после");
+  assert.equal((await store.listVersions()).find((v) => v.kind === "conflict").text, "до потери ключа"); // both kept
   const s = new Sync({ store, keys: await store.getMeta("key"), baseUrl: BASE, fetch: w.fetch, clock });
   await s.check();
   assert.equal((await store.current()).text, "до потери ключа, и после");
@@ -346,7 +349,7 @@ test("nothing sent to the network is plaintext: not the note, not the password",
   await a.sync.flush();
   await a.store.save("");
   await a.sync.upload();
-  await findBackup({ password: PW, baseUrl: BASE, fetch: w.fetch, iterations: 1000 });
+  await findBackup({ keys: await testKeys(PW), baseUrl: BASE, fetch: w.fetch });
   await a.sync.check();
   assert.ok(w.puts().length >= 4);
   for (const r of w.log) {
@@ -384,4 +387,322 @@ test("keys sort newest first and decode to server time", () => {
   assert.equal(keyTime(k(1_700_000_000_000)), 1_700_000_000_000);
   assert.ok(k(2_000_000_000_000) < k(1_000_000_000_000));
   assert.equal(typeof seal, "function");
+});
+
+// ---------- partial wipe: never a blank upload ----------
+
+async function deleteCurrent(idb) {
+  const db = await openDB(idb);
+  const tx = db.transaction("note", "readwrite");
+  tx.objectStore("note").delete("current");
+  await new Promise((r) => { tx.oncomplete = r; });
+  db.close();
+}
+
+// A phone that synced `text`, then lost only its `current` record.
+async function wiped(w, clock, text) {
+  const idb = freshIdb();
+  const p = await phone(w, clock, { text, idb });
+  await p.sync.upload();
+  await deleteCurrent(idb);
+  const again = await phone(w, clock, { idb, sync: await p.store.getMeta("sync") });
+  assert.equal(await again.store.current(), undefined);
+  return { ...again, idb };
+}
+
+test("partial wipe: hiding the app before the check uploads nothing", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await wiped(w, clock, "мои записи");
+  const puts = w.puts().length;
+  await p.sync.flush();
+  await p.sync.upload({ force: true });
+  assert.equal(w.puts().length, puts);
+});
+
+test("partial wipe: the check rebuilds the note from the backup's head and uploads nothing blank", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await wiped(w, clock, "мои записи");
+  const puts = w.puts().length;
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "мои записи");
+  assert.deepEqual(p.remote, ["мои записи"]);
+  await p.sync.flush();
+  assert.equal(w.puts().length, puts);
+  for (const r of w.puts()) assert.notEqual((await decryptPut(p.keys, r)).trim(), "");
+});
+
+test("partial wipe offline: nothing is uploaded until the check can run", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await wiped(w, clock, "мои записи");
+  const puts = w.puts().length;
+  w.state.offline = true;
+  await p.sync.check();
+  await p.sync.flush();
+  await clock.advance(10 * MIN);
+  assert.equal(await p.store.current(), undefined);
+  w.state.offline = false;
+  await clock.advance(MAX_BACKOFF);
+  assert.equal((await p.store.current()).text, "мои записи");
+  assert.equal(w.puts().length, puts);
+});
+
+test("partial wipe with the server empty: rebuilt from the last synced text, which is uploaded", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await wiped(w, clock, "мои записи");
+  w.notes.clear();
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "мои записи");
+  assert.equal(await decryptPut(p.keys, w.puts().at(-1)), "мои записи");
+});
+
+test("a backup never starts with a blank note", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock);
+  await p.store.save("x");
+  await p.store.save(" ");
+  await p.sync.upload({ force: true });
+  await p.sync.check();
+  assert.equal(w.puts().length, 0);
+});
+
+// ---------- setup and restore ----------
+
+test("setup with a password that already has a copy restores it, and uploads nothing", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const old = await phone(w, clock, { text: "записи с прошлого телефона" });
+  await old.sync.upload();
+  const puts = w.puts().length;
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  const r = await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "new", create: true, iterations: 1000 });
+  assert.equal(r.result, "restored");
+  assert.equal(r.text, "записи с прошлого телефона");
+  const p = await phone(w, clock, { idb, sync: await store.getMeta("sync") });
+  await p.sync.check();
+  await p.sync.flush();
+  assert.equal(w.puts().length, puts);
+  assert.equal((await p.store.current()).text, "записи с прошлого телефона");
+});
+
+test("setup offline over an existing copy: the first check restores it, never uploads blank", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const old = await phone(w, clock, { text: "записи с прошлого телефона" });
+  await old.sync.upload();
+  const puts = w.puts().length;
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  w.state.offline = true;
+  const r = await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "new", create: true, iterations: 1000 });
+  assert.deepEqual([r.result, r.offline], ["created", true]);
+  w.state.offline = false;
+  const p = await phone(w, clock, { idb, sync: await store.getMeta("sync") });
+  await p.sync.flush();
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "записи с прошлого телефона");
+  assert.equal(w.puts().length, puts);
+});
+
+test("setup offline, then typing: the copy's text is kept and pinned before hers goes on top", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const old = await phone(w, clock, { text: "длинные записи с прошлого телефона" });
+  await old.sync.upload();
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  w.state.offline = true;
+  await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "new", create: true, iterations: 1000 });
+  w.state.offline = false;
+  const p = await phone(w, clock, { idb, sync: await store.getMeta("sync") });
+  await p.store.save("новое");
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "новое");
+  assert.equal((await p.store.listVersions()).find((v) => v.kind === "conflict").text, "длинные записи с прошлого телефона");
+  const [pin, mine] = w.puts().slice(-2);
+  assert.equal(pin.headers["quick-keep"], "1");
+  assert.equal(await decryptPut(p.keys, pin), "длинные записи с прошлого телефона");
+  assert.equal(await decryptPut(p.keys, mine), "новое");
+});
+
+test("restore: a 404 writes nothing and never creates; only setup (with its confirm field) starts fresh", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  const before = await dump(idb);
+  const r = await connect({ password: "never used password!!", store, baseUrl: BASE, fetch: w.fetch, device: "d", iterations: 1000 });
+  assert.equal(r.result, "missing");
+  assert.equal(await dump(idb), before);
+  assert.equal(await store.getMeta("key"), undefined);
+  assert.equal(w.puts().length, 0);
+  const s = await connect({ password: "never used password!!", store, baseUrl: BASE, fetch: w.fetch, device: "d", create: true, iterations: 1000 });
+  assert.equal(s.result, "created");
+  assert.ok(await store.getMeta("key"));
+  assert.equal(w.puts().length, 0);
+});
+
+test("restore offline throws and writes nothing; an unreadable copy is not adopted", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const { store, idb } = await loadedStore(freshIdb(), clock);
+  const before = await dump(idb);
+  w.state.offline = true;
+  await assert.rejects(connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "d", iterations: 1000 }));
+  w.state.offline = false;
+  const p = await phone(w, clock, { text: "x" });
+  await p.sync.upload();
+  w.bytes(p.keys.id, w.head(p.keys.id))[40] ^= 1;
+  const r = await connect({ password: PW, store, baseUrl: BASE, fetch: w.fetch, device: "d", create: true, iterations: 1000 });
+  assert.equal(r.result, "unreadable");
+  assert.equal(await dump(idb), before);
+});
+
+// ---------- ordering comes from inside the ciphertext ----------
+
+test("rollback refusal: an old version re-served under a newer key is not fast-forwarded", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "версия 1" });
+  await p.sync.upload();
+  const oldKey = w.head(p.keys.id);
+  clock.t += MIN;
+  await p.store.save("версия 1 и 2");
+  await p.sync.upload();
+  clock.t += MIN;
+  const replayed = w.replayAsHead(p.keys.id, oldKey); // newest key, old savedAt inside
+  assert.ok(keyTime(replayed) > keyTime((await p.store.getMeta("sync")).lastServerKey));
+  await p.sync.check();
+  assert.equal((await p.store.current()).text, "версия 1 и 2");
+  assert.deepEqual(p.remote, []);
+  assert.equal((await p.store.listVersions()).find((v) => v.kind === "conflict").text, "версия 1");
+  assert.equal(await decryptPut(p.keys, { body: w.bytes(p.keys.id, w.head(p.keys.id)) }), "версия 1 и 2");
+});
+
+test("savedAt sealed in each upload only grows, even if the clock goes back", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "раз" });
+  await p.sync.upload();
+  clock.t -= 60 * MIN;
+  await p.store.save("раз два");
+  await p.sync.upload();
+  const [a, b] = await Promise.all(w.puts().map((r) => open(p.keys.encKey, p.keys.id, r.body)));
+  assert.ok(b.savedAt > a.savedAt);
+  assert.equal((await p.store.getMeta("sync")).syncedAt, b.savedAt);
+});
+
+test("isNewer: strictly newer than the last sync; never synced takes anything; unknown is never newer", () => {
+  assert.equal(isNewer(5, { lastServerKey: "k", syncedAt: 4 }), true);
+  assert.equal(isNewer(4, { lastServerKey: "k", syncedAt: 4 }), false);
+  assert.equal(isNewer(5, { lastServerKey: "k" }), false);
+  assert.equal(isNewer(undefined, { lastServerKey: null }), false);
+  assert.equal(isNewer(1, { lastServerKey: null }), true);
+});
+
+// ---------- pins and conflicts ----------
+
+test("pin contract: the pin carries no parent and never becomes the head; the real upload keeps its parent", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "длинный список дел" });
+  await p.sync.upload();
+  const parent = w.head(p.keys.id);
+  await p.store.save("");
+  await p.sync.upload();
+  const [, pin, cleared] = w.puts();
+  assert.equal(pin.headers["quick-keep"], "1");
+  assert.equal(pin.headers["quick-parent"], undefined);
+  assert.equal(cleared.headers["quick-parent"], parent);
+  assert.ok(!w.head(p.keys.id).endsWith("-k"));
+  assert.equal(await decryptPut(p.keys, { body: w.bytes(p.keys.id, w.head(p.keys.id)) }), "");
+  assert.deepEqual(p.notices.filter((n) => n === "conflict"), []); // no false conflict from the pin
+  assert.ok(w.versions(p.keys.id).some((k) => k.endsWith("-k")));
+});
+
+test("a conflict reported by a PUT is never dropped: kept later if its text cannot be fetched now", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const a = await phone(w, clock, { text: "А" });
+  await a.sync.upload();
+  const b = await phone(w, clock);
+  await b.store.save("Б от другого телефона");
+  await b.sync.upload({ force: true, parent: w.head(a.keys.id) });
+  await a.store.save("А2");
+  const real = w.fetch;
+  a.sync.fetch = async (url, init) => {
+    if (url.includes("/v/")) throw new TypeError("Failed to fetch"); // the connection drops after the PUT
+    return real(url, init);
+  };
+  await a.sync.upload();
+  const pending = (await a.store.getMeta("sync")).pendingConflict;
+  assert.ok(pending);
+  assert.equal((await a.store.listVersions()).find((v) => v.kind === "conflict"), undefined);
+  a.sync.fetch = real;
+  await a.sync.check();
+  assert.equal((await a.store.listVersions()).find((v) => v.kind === "conflict").text, "Б от другого телефона");
+  assert.equal((await a.store.getMeta("sync")).pendingConflict, null);
+  assert.ok(a.notices.includes("conflict"));
+});
+
+test("a race where ours empties the other phone's text pins the other text too", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const a = await phone(w, clock, { text: "общее" });
+  await a.sync.upload();
+  const b = await phone(w, clock);
+  await b.store.save("длинный текст с другого телефона");
+  await b.sync.upload({ force: true, parent: w.head(a.keys.id) });
+  await a.store.save(" ");
+  await a.sync.upload();
+  const pins = await Promise.all(w.puts().filter((r) => r.headers["quick-keep"] === "1").map((r) => decryptPut(a.keys, r)));
+  assert.ok(pins.includes("длинный текст с другого телефона"), pins.join(" | "));
+});
+
+test("history restore without a phone note: pins the head before a big cut and reports conflicts", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "длинная заметка, которая сейчас в копии" });
+  await p.sync.upload();
+  const r = await restoreToCopy({ keys: p.keys, baseUrl: BASE, fetch: w.fetch, now: clock.now(), text: "коротко" });
+  assert.equal(r.conflict, false);
+  const [pin, put] = w.puts().slice(-2);
+  assert.equal(pin.headers["quick-keep"], "1");
+  assert.equal(await decryptPut(p.keys, pin), "длинная заметка, которая сейчас в копии");
+  assert.equal(await decryptPut(p.keys, put), "коротко");
+  const list = await listBackup({ id: p.keys.id, baseUrl: BASE, fetch: w.fetch });
+  assert.equal(list.head, w.head(p.keys.id));
+  assert.equal(list.versions.filter((v) => v.keep).length, 1);
+  // Someone else moved the head between the read and the write.
+  const real = w.fetch;
+  const racing = async (url, init) => {
+    const res = await real(url, init);
+    if ((init.method ?? "GET") === "GET") { clock.t += 1; await p.store.save("с телефона"); await p.sync.upload({ force: true }); }
+    return res;
+  };
+  const r2 = await restoreToCopy({ keys: p.keys, baseUrl: BASE, fetch: racing, now: clock.now(), text: "из истории" });
+  assert.equal(r2.conflict, true);
+});
+
+// ---------- refused for good: 413 / 400 ----------
+
+test("413 stops retries at once and shows a notice; a changed text is tried again", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "текст" });
+  w.state.putStatus = 413;
+  await p.sync.upload();
+  assert.equal(w.puts().length, 1);
+  assert.ok(p.notices.includes("too-big"));
+  assert.ok(!p.notices.includes("failed"));
+  await clock.advance(60 * MIN);
+  await p.sync.flush();
+  assert.equal(w.puts().length, 1);
+  w.state.putStatus = 0;
+  await typeAndSave(p, "текст короче");
+  await clock.advance(DEBOUNCE);
+  assert.equal(w.puts().length, 2);
+  assert.equal((await p.store.getMeta("sync")).dirty, false);
+});
+
+test("400 is permanent too; a note that would pad past 8 MiB is not even sent", async () => {
+  const clock = new Clock(), w = mockWorker(clock);
+  const p = await phone(w, clock, { text: "текст" });
+  w.state.putStatus = 400;
+  await p.sync.upload();
+  assert.ok(p.notices.includes("refused"));
+  assert.equal(clock.pending(), 0);
+  w.state.putStatus = 0;
+  const huge = "a".repeat(4 * 1024 * 1024 + 1); // JSON over 4 MiB pads to 8 MiB + header
+  await p.store.save(huge);
+  const puts = w.puts().length;
+  await p.sync.upload();
+  assert.equal(w.puts().length, puts);
+  assert.equal(p.notices.at(-1), "too-big");
+  assert.equal(clock.pending(), 0);
+  assert.equal((await p.store.current()).text, huge); // the phone keeps it all
 });

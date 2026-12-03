@@ -78,13 +78,17 @@ export async function testKeys(password = "test password, long enough!") {
 
 const sha256 = async (s) => Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(s, "hex"))).toString("hex");
 
-// The Worker as the contract describes it. `log` records every request.
+// The Worker as the contract describes it: a head pointer that only normal
+// PUTs move, pins (`Quick-Keep: 1`) that never become the head, conflict =
+// Quick-Parent ≠ the replaced head, `/list` = { head, versions }.
+// `log` records every request.
 export function mockWorker(clock) {
-  const notes = new Map(); // id -> { auth, versions: Map(key -> bytes) }
+  const notes = new Map(); // id -> { auth, head, versions: Map(key -> bytes) }
   const log = [];
-  const state = { offline: false, failPuts: 0, seq: 0 };
+  const state = { offline: false, failPuts: 0, putStatus: 0, seq: 0 };
   const reply = (body, status, headers = {}) => new Response(body, { status, headers });
   const sorted = (n) => [...n.versions.keys()].sort();
+  const newKey = (pinned) => `${String(9_999_999_999_999 - clock.now()).padStart(13, "0")}-${String(1e15 - ++state.seq).padStart(16, "0")}${pinned ? "-k" : ""}`;
 
   async function fetch(url, init = {}) {
     const method = init.method ?? "GET";
@@ -96,6 +100,7 @@ export function mockWorker(clock) {
     const [, id, view, key] = m;
     const n = notes.get(id);
     if (method === "PUT") {
+      if (state.putStatus) return reply("", state.putStatus);
       if (state.failPuts > 0) { state.failPuts--; return reply("busy", 503); }
       const token = /^Bearer ([0-9a-f]{64})$/.exec(headers.authorization ?? "")?.[1];
       if (!token) return reply("", 401);
@@ -104,33 +109,50 @@ export function mockWorker(clock) {
       if (body.length > 8 * 1024 * 1024) return reply("", 413);
       if (body[0] !== 1 || padded < 16384 || (padded & (padded - 1)) !== 0) return reply("", 400);
       const hash = await sha256(token);
-      const note = n ?? { auth: hash, versions: new Map() };
+      const note = n ?? { auth: hash, head: null, versions: new Map() };
       if (note.auth !== hash) return reply("", 403);
       notes.set(id, note);
-      const prevHead = sorted(note)[0] ?? null;
-      const k = `${String(9_999_999_999_999 - clock.now()).padStart(13, "0")}-${String(1e15 - ++state.seq).padStart(16, "0")}${headers["quick-keep"] === "1" ? "-k" : ""}`;
+      const pinned = headers["quick-keep"] === "1";
+      const k = newKey(pinned);
       note.versions.set(k, body.slice());
+      const json = { "Content-Type": "application/json" };
+      if (pinned) return reply(JSON.stringify({ key: k, pinned: true }), 201, json);
+      const prevHead = note.head;
+      note.head = k;
       const parent = headers["quick-parent"] ?? "";
-      return reply(JSON.stringify({ key: k, prevHead, conflict: parent !== (prevHead ?? "") }), 201,
-        { "Content-Type": "application/json" });
+      return reply(JSON.stringify({ key: k, prevHead, conflict: parent !== (prevHead ?? "") }), 201, json);
     }
-    if (!n || !n.versions.size) return view === "list" ? reply(JSON.stringify({ versions: [] }), 200) : reply("", 404);
     if (view === "list") {
-      return reply(JSON.stringify({ versions: sorted(n).map((k) => ({
+      if (!n) return reply(JSON.stringify({ head: null, versions: [] }), 200);
+      return reply(JSON.stringify({ head: n.head, versions: sorted(n).map((k) => ({
         key: k, at: 9_999_999_999_999 - Number(k.slice(0, 13)), size: n.versions.get(k).length, keep: k.endsWith("-k") })) }), 200);
     }
-    const k = key ?? sorted(n)[0];
-    const bytes = n.versions.get(k);
+    const k = key ?? n?.head;
+    const bytes = k && n?.versions.get(k);
     if (!bytes) return reply("", 404);
     if (view === "look") return reply(Buffer.from(bytes).toString("base64"), 200, { "Quick-Key": k });
     return reply(bytes.slice(), 200, { "Quick-Key": k, "Content-Type": "application/octet-stream" });
   }
 
+  const unpinned = (id) => sorted(notes.get(id)).filter((k) => !k.endsWith("-k"));
   return {
     fetch, log, state, notes,
     puts: () => log.filter((r) => r.method === "PUT"),
     versions: (id) => (notes.get(id) ? sorted(notes.get(id)) : []),
+    head: (id) => notes.get(id)?.head ?? null,
+    bytes: (id, k) => notes.get(id).versions.get(k),
     // Simulate a server that lost its newest versions (a rollback).
-    dropNewest: (id, count) => { const n = notes.get(id); for (const k of sorted(n).slice(0, count)) n.versions.delete(k); },
+    dropNewest: (id, count) => {
+      const n = notes.get(id);
+      for (const k of unpinned(id).slice(0, count)) n.versions.delete(k);
+      n.head = unpinned(id)[0] ?? null;
+    },
+    // A hostile server re-serves an old version as a brand-new head (newest key).
+    replayAsHead: (id, oldKey) => {
+      const n = notes.get(id), k = newKey(false);
+      n.versions.set(k, n.versions.get(oldKey).slice());
+      n.head = k;
+      return k;
+    },
   };
 }

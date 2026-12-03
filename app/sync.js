@@ -1,6 +1,6 @@
 // Backup: sends only sealed envelopes to the Worker. Design: storage-design.md §3, §4.
-// The phone always saves first; nothing here can change the note except
-// adoptRemote(), which runs only when nothing local is unsaved or unsynced.
+// The phone always saves first. Nothing here changes the note except
+// adoptRemote() and recoverCurrent(), and only when nothing local is lost.
 
 import { seal, open, deriveKeys } from "./crypto.js";
 
@@ -9,10 +9,23 @@ export const MAX_WAIT = 20_000;
 export const MAX_BACKOFF = 5 * 60_000;
 export const KEEPALIVE_LIMIT = 64 * 1024;
 export const NOTICE_AFTER = 3 * 24 * 60 * 60_000;
+export const MAX_BODY = 8 * 1024 * 1024; // the Worker refuses larger bodies (413)
 
 const blank = (t) => !t || t.trim() === "";
-// Keys are <9999999999999 − serverMs>-…, so a smaller prefix is newer.
+// Clearing or halving: the previous text is pinned on the server first.
+export const bigCut = (prev, next) => !blank(prev) && (blank(next) || next.length * 2 < prev.length);
+// Keys are <9999999999999 − serverMs>-…, so a smaller prefix is newer. Only
+// for showing dates: which text is newer is never decided by the server.
 export const keyTime = (key) => 9_999_999_999_999 - Number(key.slice(0, 13));
+
+// Is a sealed payload strictly newer than what this phone last synced? Decided
+// by the savedAt inside the ciphertext, which the server cannot change.
+// Never synced: anything is. Synced without a known savedAt: nothing is.
+export function isNewer(savedAt, sync) {
+  if (typeof savedAt !== "number") return false;
+  if (!sync.lastServerKey) return true;
+  return typeof sync.syncedAt === "number" && savedAt > sync.syncedAt;
+}
 
 export class Sync {
   // keys: { encKey, id, writeToken, device }; clock: { now, setTimeout, clearTimeout }
@@ -24,9 +37,11 @@ export class Sync {
     this.inputs = 0;      // counts typing, so a launch check can tell if she typed meanwhile
     this.debounce = null;
     this.maxWait = null;
-    this.retry = null;
+    this.retry = null;    // the next upload attempt
+    this.recheck = null;  // the next launch-check attempt (kept apart: an upload must not cancel it)
     this.backoff = 0;
-    this.kept = null;     // syncedText already re-uploaded with Quick-Keep
+    this.pinned = null;   // the last text pinned with Quick-Keep
+    this.refused = null;  // the text the Worker refused for good (413/400)
   }
 
   // ---- triggers ----
@@ -54,113 +69,174 @@ export class Sync {
 
   async check() {
     const inputsAtStart = this.inputs;
-    let res;
+    let res, payload = null;
     try {
       res = await this.fetch(this.base, { method: "GET", cache: "no-store" });
+      if (!res.ok && res.status !== 404) throw new Error(`GET ${res.status}`);
+      if (res.ok) payload = await open(this.keys.encKey, this.keys.id, await res.arrayBuffer()).catch(() => null);
     } catch {
-      return this.#failed(() => this.check());
+      return this.#failed(() => this.check(), "recheck");
     }
+    const head = res.ok ? res.headers.get("Quick-Key") : null;
     const sync = (await this.store.getMeta("sync")) ?? {};
-    const local = (await this.store.current())?.text ?? "";
-    if (res.status === 404) return sync.dirty || local !== sync.syncedText ? this.upload({ force: true }) : undefined;
-    if (!res.ok) return this.#failed(() => this.check());
-    const head = res.headers.get("Quick-Key");
-    const body = new Uint8Array(await res.arrayBuffer());
+    if (sync.pendingConflict) await this.#keepOther(sync.pendingConflict);
+    const cur = await this.store.current();
+    if (cur === undefined) return this.#recover(sync, payload);
+    const local = cur.text;
 
-    if (head === sync.lastServerKey) {
-      if (sync.dirty) return this.upload();
-      return this.store.markSynced(sync.syncedText, head);
-    }
-    let remote;
-    try { remote = (await open(this.keys.encKey, this.keys.id, body)).text; } catch { remote = null; }
-    if (remote === null) return this.upload({ force: true, parent: head }); // unreadable head: put ours on top
-
+    if (!head) return sync.dirty || local !== sync.syncedText ? this.upload({ force: true }) : undefined;
+    if (head === sync.lastServerKey) return sync.dirty ? this.upload() : this.store.markSynced(sync.syncedText, head);
+    if (!payload) return this.upload({ force: true, parent: head }); // unreadable head: put ours on top
+    const remote = payload.text;
+    if (remote === local) return this.store.markSynced(local, head, payload.savedAt);
     const untouched = !sync.dirty && local === sync.syncedText && this.inputs === inputsAtStart;
-    const newer = sync.lastServerKey && keyTime(head) > keyTime(sync.lastServerKey);
-    if (remote === local) return this.store.markSynced(local, head);
-    if (untouched && newer) {
+    if (untouched && isNewer(payload.savedAt, sync)) {
       try {
-        await this.store.adoptRemote(remote, local, head);
-        this.onRemoteText(remote, local);
+        await this.store.adoptRemote(remote, local, head, payload.savedAt);
+        this.onRemoteText(remote);
         return;
       } catch { /* she typed meanwhile: fall through to conflict */ }
     }
-    // Conflict (typed, or the head is older: a rollback). Keep both.
+    // Conflict: she typed, or the head is not newer than what this phone last
+    // synced (a rollback, or a replayed old copy). Keep both.
     await this.store.addVersion("conflict", remote);
     this.onNotice("conflict");
-    return this.upload({ force: true, parent: head });
+    return this.upload({ force: true, parent: head, previous: remote });
+  }
+
+  // The note record is gone (a partial wipe) but the key is not. Nothing is
+  // uploaded until it is written back from the newest text there is: the
+  // backup's head (unless older than this phone's last sync), else the last
+  // synced text, else the newest local version. Then the usual check runs.
+  async #recover(sync, payload) {
+    const headText = payload && !(payload.savedAt < (sync.syncedAt ?? 0)) ? payload.text : null;
+    const text = [headText, sync.syncedText, (await this.store.listVersions())[0]?.text].find((t) => !blank(t));
+    if (text === undefined) return; // nothing to recover, so nothing to upload
+    try {
+      await this.store.recoverCurrent(text);
+      this.onRemoteText(text);
+    } catch (e) {
+      if (e.message !== "changed") return this.#failed(() => this.check(), "recheck");
+      // a save got there first: the usual check handles it
+    }
+    return this.check();
   }
 
   // ---- upload ----
 
-  async upload({ keepalive = false, force = false, parent } = {}) {
-    this.clock.clearTimeout(this.debounce);
-    this.clock.clearTimeout(this.maxWait);
-    this.clock.clearTimeout(this.retry);
+  async upload(opts = {}) {
+    for (const t of [this.debounce, this.maxWait, this.retry]) this.clock.clearTimeout(t);
     this.debounce = this.maxWait = this.retry = null;
     if (this.inFlight) { this.again = true; return; }
     this.inFlight = true;
-    let failed = false;
+    let error = null;
     try {
-      const sync = (await this.store.getMeta("sync")) ?? {};
-      const text = (await this.store.current())?.text ?? "";
-      if (force || sync.dirty || text !== sync.syncedText) {
-        let parentKey = parent ?? sync.lastServerKey;
-        // Before a big deletion, put the previous text back on top, marked to keep.
-        if (!blank(sync.syncedText) && (blank(text) || text.length * 2 < sync.syncedText.length)
-            && this.kept !== sync.syncedText) {
-          parentKey = (await this.#put(sync.syncedText, parentKey, { keep: true })).key;
-          this.kept = sync.syncedText;
-        }
-        const result = await this.#put(text, parentKey, { keepalive });
-        await this.store.markSynced(text, result.key);
-        this.backoff = 0;
-        this.onNotice("ok");
-        if (result.conflict && result.prevHead) await this.#keepOther(result.prevHead);
-      }
-    } catch {
-      failed = true;
+      await this.#send(opts);
+    } catch (e) {
+      error = e;
     } finally {
       this.inFlight = false;
     }
-    if (failed) return this.#failed(() => this.upload({ force, parent }));
+    // Refused for good (too big, or malformed): no retries until the text changes.
+    if (error?.permanent) this.onNotice(error.status === 413 ? "too-big" : "refused");
+    else if (error) return this.#failed(() => this.upload(opts));
     if (this.again) { this.again = false; return this.upload(); }
   }
 
-  #put(text, parentKey, { keep = false, keepalive = false } = {}) {
-    return putText({ keys: this.keys, base: this.base, fetch: this.fetch, now: this.clock.now(),
-      text, parentKey, keep, keepalive });
-  }
-
-  // Another device uploaded in between: keep its text here too.
-  async #keepOther(key) {
+  async #send({ keepalive = false, force = false, parent, previous }) {
+    const sync = (await this.store.getMeta("sync")) ?? {};
+    const cur = await this.store.current();
+    if (cur === undefined) return;                       // no note record: never upload (see #recover)
+    const text = cur.text;
+    if (!force && !sync.dirty && text === sync.syncedText) return;
+    if (blank(text) && !sync.lastServerKey) return;     // a backup never starts blank
+    if (text === this.refused) return;
+    const savedAt = Math.max(this.clock.now(), (sync.syncedAt ?? 0) + 1);
     try {
-      const res = await this.fetch(`${this.base}/v/${key}`, { method: "GET" });
-      if (!res.ok) return;
-      const { text } = await open(this.keys.encKey, this.keys.id, await res.arrayBuffer());
-      const local = (await this.store.current())?.text ?? "";
-      if (text !== local) { await this.store.addVersion("conflict", text); this.onNotice("conflict"); }
-    } catch { /* it is still on the server */ }
+      // Before a big deletion, pin the previous text. A pin never becomes the head.
+      const prev = previous ?? sync.syncedText;
+      if (bigCut(prev, text) && this.pinned !== prev) {
+        await this.#put(prev, { keep: true, savedAt });
+        this.pinned = prev;
+      }
+      const result = await this.#put(text, { parent: parent ?? sync.lastServerKey, keepalive, savedAt });
+      await this.store.markSynced(text, result.key, savedAt, result.conflict ? result.prevHead : null);
+      this.backoff = 0;
+      this.refused = null;
+      this.onNotice("ok");
+      if (result.conflict && result.prevHead) await this.#keepOther(result.prevHead, text);
+    } catch (e) {
+      if (e.permanent) this.refused = text;
+      throw e;
+    }
   }
 
-  #failed(again) {
+  #put(text, opts) {
+    return putText({ keys: this.keys, base: this.base, fetch: this.fetch, text, ...opts });
+  }
+
+  // A normal PUT replaced another head (a conflict): keep that text here too,
+  // and pin it if ours cut it down. Until its text is fetched, its key stays
+  // in sync.pendingConflict and is tried again at the next check.
+  async #keepOther(key, uploaded) {
+    let res;
+    try {
+      res = await this.fetch(`${this.base}/v/${key}`, { method: "GET" });
+    } catch {
+      return; // offline: try again later
+    }
+    if (!res.ok && res.status !== 404) return;
+    try {
+      const text = res.ok ? (await open(this.keys.encKey, this.keys.id, await res.arrayBuffer())).text : undefined;
+      const local = (await this.store.current())?.text ?? "";
+      if (text !== undefined && uploaded !== undefined && bigCut(text, uploaded)) {
+        await this.#put(text, { keep: true, savedAt: this.clock.now() });
+      }
+      const differs = text !== undefined && text !== local;
+      await this.store.settleConflict(differs ? text : undefined); // gone or unreadable: nothing to keep
+      if (differs) this.onNotice("conflict");
+    } catch { /* stays pending */ }
+  }
+
+  #failed(again, slot = "retry") {
     this.backoff = Math.min(MAX_BACKOFF, this.backoff ? this.backoff * 2 : DEBOUNCE);
-    this.clock.clearTimeout(this.retry);
-    this.retry = this.clock.setTimeout(again, this.backoff);
+    this.clock.clearTimeout(this[slot]);
+    this[slot] = this.clock.setTimeout(again, this.backoff);
     this.onNotice("failed");
   }
 }
 
-// Seal `text` and store it as a new version. Returns { key, prevHead, conflict }.
-export async function putText({ keys, base, fetch, now, text, parentKey, keep = false, keepalive = false }) {
-  const body = await seal(keys.encKey, keys.id, { text, savedAt: now, device: keys.device });
+const refusal = (status) => Object.assign(new Error(`PUT ${status}`), { status, permanent: true });
+
+// Seal `text` and store it as a new version. A normal PUT returns
+// { key, prevHead, conflict }; a pin (`keep`) returns { key, pinned: true }
+// and never becomes the head. 413/400 (or a body that would get 413) throw a
+// permanent error: retrying cannot help.
+export async function putText({ keys, base, fetch, text, savedAt, parent, keep = false, keepalive = false }) {
+  const body = await seal(keys.encKey, keys.id, { text, savedAt, device: keys.device });
+  if (body.byteLength > MAX_BODY) throw refusal(413);
   const headers = { "Authorization": `Bearer ${keys.writeToken}`, "Content-Type": "application/octet-stream" };
-  if (parentKey) headers["Quick-Parent"] = parentKey;
   if (keep) headers["Quick-Keep"] = "1";
+  else if (parent) headers["Quick-Parent"] = parent;
   const res = await fetch(base, { method: "PUT", headers, body,
     keepalive: keepalive && body.byteLength <= KEEPALIVE_LIMIT });
+  if (res.status === 413 || res.status === 400) throw refusal(res.status);
   if (!res.ok) throw new Error(`PUT ${res.status}`);
   return await res.json();
+}
+
+// history.html with no note on this phone: make `text` the copy's head by the
+// same rules as an upload: newer savedAt, the old head pinned before a big
+// cut, and the Worker's conflict flag passed back.
+export async function restoreToCopy({ keys, baseUrl, fetch, now, text }) {
+  const base = `${baseUrl}/v1/n/${keys.id}`;
+  const res = await fetch(base, { method: "GET", cache: "no-store" });
+  if (!res.ok && res.status !== 404) throw new Error(`GET ${res.status}`);
+  const head = res.ok ? res.headers.get("Quick-Key") : null;
+  const prev = res.ok ? await open(keys.encKey, keys.id, await res.arrayBuffer()).catch(() => null) : null;
+  const savedAt = Math.max(now, (prev?.savedAt ?? 0) + 1);
+  if (bigCut(prev?.text, text)) await putText({ keys, base, fetch, text: prev.text, savedAt, keep: true });
+  return await putText({ keys, base, fetch, text, savedAt, parent: head });
 }
 
 // Days the backup has been behind, or 0 when there is nothing to report.
@@ -170,34 +246,58 @@ export function behindDays(sync, localText, now) {
   return since >= NOTICE_AFTER ? Math.floor(since / (24 * 60 * 60_000)) : 0;
 }
 
-// New phone or re-entered password: find the newest readable version.
-// Only reads; a missing copy is reported, never created.
-export async function findBackup({ password, baseUrl, fetch, iterations }) {
-  const keys = await deriveKeys(password, iterations);
+// The newest readable version for these keys. Only reads; a missing copy is
+// reported, never created. Returns { found: false }, { found: true,
+// unreadable: true } or { found: true, key, text, savedAt }.
+export async function findBackup({ keys, baseUrl, fetch }) {
   const base = `${baseUrl}/v1/n/${keys.id}`;
   const res = await fetch(base, { method: "GET", cache: "no-store" });
-  if (res.status === 404) return { found: false, keys };
+  if (res.status === 404) return { found: false };
   if (!res.ok) throw new Error(`GET ${res.status}`);
   const head = res.headers.get("Quick-Key");
-  try {
-    return { found: true, keys, key: head, ...(await open(keys.encKey, keys.id, await res.arrayBuffer())) };
-  } catch { /* try older versions */ }
-  for (const v of await listBackup({ id: keys.id, baseUrl, fetch })) {
+  const read = async (key, r) => ({ found: true, key, ...(await open(keys.encKey, keys.id, await r.arrayBuffer())) });
+  try { return await read(head, res); } catch { /* try older versions */ }
+  for (const v of (await listBackup({ id: keys.id, baseUrl, fetch })).versions) {
     if (v.key === head) continue;
     try {
       const r = await fetch(`${base}/v/${v.key}`, { method: "GET" });
-      if (r.ok) return { found: true, keys, key: v.key, ...(await open(keys.encKey, keys.id, await r.arrayBuffer())) };
+      if (r.ok) return await read(v.key, r);
     } catch { /* next */ }
   }
-  return { found: true, keys, unreadable: true };
+  return { found: true, unreadable: true };
 }
 
+// Setup and restore. The id is looked up first, so an existing copy is
+// restored and never overwritten; only setup (`create`) may start a new one,
+// and only after a 404 (or offline: the launch check then restores the copy
+// before anything is uploaded). Key, sync state and the restored text are
+// committed in one transaction. Returns { result: "restored" | "created" |
+// "missing" | "unreadable", text, conflict, offline }.
+export async function connect({ password, store, baseUrl, fetch, device, create = false, iterations }) {
+  const keys = { ...(await deriveKeys(password, iterations)), device };
+  let found;
+  try {
+    found = await findBackup({ keys, baseUrl, fetch });
+  } catch {
+    if (!create) throw Object.assign(new Error("offline"), { offline: true });
+    found = { found: false, offline: true };
+  }
+  if (found.unreadable) return { result: "unreadable" };
+  if (!found.found && !create) return { result: "missing" };
+  const remote = found.found ? { text: found.text, key: found.key, savedAt: found.savedAt } : null;
+  const r = await store.connect(keys, remote);
+  return { result: remote ? "restored" : "created", offline: Boolean(found.offline), ...r };
+}
+
+// { head, versions: [{ key, at, size, keep }] }, newest first. A pinned
+// (`keep`) version is never the head.
 export async function listBackup({ id, baseUrl, fetch }) {
   const res = await fetch(`${baseUrl}/v1/n/${id}/list`, { method: "GET", cache: "no-store" });
-  if (res.status === 404) return [];
+  if (res.status === 404) return { head: null, versions: [] };
   if (!res.ok) throw new Error(`list ${res.status}`);
-  const { versions } = await res.json();
-  return versions.map((v) => ({ key: v.key, at: keyTime(v.key), size: v.size }));
+  const { head, versions } = await res.json();
+  return { head: head ?? null,
+    versions: versions.map((v) => ({ key: v.key, at: keyTime(v.key), size: v.size, keep: Boolean(v.keep) })) };
 }
 
 // What the main screen does after loading. Key lost but text present:
