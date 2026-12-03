@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Quick: design mockup</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #E6E4DF; color: #1C1C1E;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    padding: 40px 48px 80px;
+    -webkit-font-smoothing: antialiased;
+  }
+  header { max-width: 1400px; margin-bottom: 36px; }
+  header h1 { font-size: 22px; font-weight: 600; }
+  header p { font-size: 14px; color: #6E6E73; margin-top: 6px; max-width: 900px; line-height: 1.45; }
+  .row { display: flex; flex-wrap: wrap; gap: 56px 48px; align-items: flex-start; margin-bottom: 64px; }
+  h2.sec { font-size: 15px; font-weight: 600; color: #3A3A3C; margin: 0 0 18px; letter-spacing: .02em; text-transform: uppercase; }
+  figure { width: 410px; }
+  figcaption { font-size: 13px; line-height: 1.45; color: #48484A; margin-top: 22px; padding: 0 10px; }
+  figcaption b { color: #1C1C1E; }
+
+  /* ---------- phone ---------- */
+  .phone {
+    position: relative; width: 390px; height: 844px; margin: 10px;
+    background: #fff; border-radius: 55px; overflow: hidden;
+    box-shadow: 0 0 0 10px #1C1C1E, 0 0 0 11px #3A3A3C, 0 30px 60px rgba(0,0,0,.28);
+  }
+  .di { position: absolute; z-index: 20; top: 11px; left: 50%; transform: translateX(-50%);
+        width: 122px; height: 35px; border-radius: 20px; background: #000; }
+  .sb { position: absolute; z-index: 10; top: 0; left: 0; right: 0; height: 47px;
+        display: flex; align-items: center; justify-content: space-between; padding: 4px 30px 0 50px;
+        color: #000; font-size: 17px; font-weight: 600; }
+  .sb .ic { display: flex; gap: 6px; align-items: center; fill: currentColor; }
+  .home { position: absolute; z-index: 30; bottom: 8px; left: 50%; transform: translateX(-50%);
+          width: 134px; height: 5px; border-radius: 3px; background: #000; }
+
+  /* ---------- Quick main screen: non-scrolling frame, scrolling sheet, arrow gutter ---------- */
+  .app { position: absolute; left: 0; right: 0; top: 0; bottom: 0;
+         display: grid; grid-template-columns: 1fr 48px; grid-template-rows: 47px 1fr 34px; }
+  .app.kb-up { bottom: 386px; grid-template-rows: 47px 1fr 0; }
+  .sheet { grid-column: 1; grid-row: 2; overflow: hidden; position: relative;
+           padding: 8px 6px 0 20px; font-size: 17px; line-height: 24px; color: #000;
+           white-space: pre-wrap; word-wrap: break-word; }
+  .sheet.at-end { display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 0; }
+  .gutter { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; justify-content: space-between;
+            align-items: flex-start; padding: 2px 0; }
+  .arrow { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
+           border: 0; background: transparent; position: relative; }
+  .arrow svg path { fill: none; stroke: #8E8E93; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+  .hit .arrow::after { content: ""; position: absolute; inset: 0; border: 1px dashed rgba(255,59,48,.55); border-radius: 8px; }
+  .caret { display: inline-block; width: 2px; height: 21px; background: #007AFF; vertical-align: -4px;
+           border-radius: 1px; animation: blink 1.05s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .quiet { font-size: 13px; line-height: 18px; color: #8E8E93; margin-top: 18px; white-space: normal; }
+  .spacer { height: 210px; flex: none; }
+
+  /* ---------- iOS keyboard (drawn) ---------- */
+  .acc { position: absolute; left: 0; right: 0; bottom: 336px; height: 50px; z-index: 5;
+         display: flex; align-items: center; justify-content: space-between; padding: 0 10px; }
+  .pill { height: 38px; border-radius: 19px; background: rgba(246,246,248,.92);
+          box-shadow: 0 1px 4px rgba(0,0,0,.12), inset 0 0 0 .5px rgba(0,0,0,.08);
+          display: flex; align-items: center; gap: 18px; padding: 0 16px; }
+  .pill svg path { fill: none; stroke: #C7C7CC; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+  .pill.done { width: 38px; padding: 0; justify-content: center; background: #007AFF; }
+  .pill.done svg path { stroke: #fff; }
+  .kb { position: absolute; left: 0; right: 0; bottom: 0; height: 336px; background: #D2D5DB;
+        border-radius: 26px 26px 0 0; padding: 0 3px; display: flex; flex-direction: column; }
+  .pred { height: 44px; display: flex; align-items: center; color: #1C1C1E; font-size: 16px; }
+  .pred span { flex: 1; text-align: center; }
+  .pred span + span { border-left: 1px solid #B9BCC3; }
+  .krow { display: flex; gap: 5px; height: 42px; margin-bottom: 11px; justify-content: center; }
+  .k { flex: 1; background: #fff; border-radius: 7px; box-shadow: 0 1px 0 #8E9096;
+       display: flex; align-items: center; justify-content: center; font-size: 21px; color: #000; }
+  .k.s { background: #ABB0BA; flex: 1.45; font-size: 15px; }
+  .k.sp { flex: 5; font-size: 15px; }
+  .k.ret { flex: 2.2; font-size: 15px; background: #ABB0BA; }
+  .krow.mid { padding: 0 2px; }
+  .kfoot { display: flex; justify-content: space-between; padding: 6px 22px 0; color: #4A4A4F; }
+  .qt { height: 44px; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 15px; color: #1C1C1E; }
+  .qt small { color: #6E6E73; font-size: 13px; }
+
+  /* ---------- forms ---------- */
+  .form { position: absolute; top: 47px; left: 0; right: 0; bottom: 0; padding: 44px 20px 0; }
+  .form h1 { font-size: 28px; line-height: 34px; font-weight: 700; letter-spacing: -.01em; }
+  .form p.lead { font-size: 17px; line-height: 24px; color: #3C3C43; margin-top: 12px; }
+  .group { margin-top: 26px; background: #F2F2F7; border-radius: 12px; overflow: hidden; }
+  .field { height: 50px; display: flex; align-items: center; padding: 0 16px; font-size: 17px; }
+  .field + .field { border-top: .5px solid #C6C6C8; margin-left: 16px; padding-left: 0; }
+  .field label { width: 84px; color: #000; flex: none; }
+  .field .v { color: #8E8E93; flex: 1; }
+  .field .v.on { color: #000; }
+  .field .ph { color: #C4C4C7; }
+  .field.strong .v { background: #FFF3B0; color: #000; border-radius: 6px; padding: 4px 8px; margin-left: -8px;
+                     font-size: 16px; display: flex; justify-content: space-between; }
+  .field.strong small { color: #8A6D00; font-size: 12px; }
+  .note { font-size: 13px; line-height: 18px; color: #6E6E73; margin: 8px 16px 0; }
+  .err { font-size: 15px; line-height: 20px; color: #D70015; margin: 10px 16px 0; }
+  .btn { margin-top: 26px; height: 52px; border-radius: 26px; background: #007AFF; color: #fff;
+         font-size: 17px; font-weight: 600; display: flex; align-items: center; justify-content: center; }
+  .btn.busy { background: #7FB8FF; }
+  .link { margin-top: 18px; text-align: center; color: #007AFF; font-size: 17px; }
+  .back { position: absolute; top: 55px; left: 12px; color: #007AFF; font-size: 17px; display: flex; align-items: center; gap: 4px; z-index: 4; }
+  .back svg path { fill: none; stroke: #007AFF; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* iOS strong-password sheet (approximation of system UI) */
+  .sp-sheet { position: absolute; left: 0; right: 0; bottom: 0; height: 300px; background: #F2F2F7;
+              border-radius: 26px 26px 0 0; padding: 22px 20px 0; text-align: center;
+              box-shadow: 0 -1px 0 rgba(0,0,0,.08); }
+  .sp-sheet .key { width: 44px; height: 44px; border-radius: 12px; background: #34C759; margin: 0 auto 12px;
+                   display: flex; align-items: center; justify-content: center; }
+  .sp-sheet p { font-size: 13px; line-height: 18px; color: #3C3C43; margin: 0 8px 18px; }
+  .sp-sheet .b1 { height: 50px; border-radius: 25px; background: #007AFF; color: #fff; font-weight: 600; font-size: 17px;
+                  display: flex; align-items: center; justify-content: center; }
+  .sp-sheet .b2 { height: 50px; display: flex; align-items: center; justify-content: center; color: #007AFF; font-size: 17px; margin-top: 6px; }
+
+  /* ---------- check page (Safari) ---------- */
+  .page { position: absolute; top: 47px; left: 0; right: 0; bottom: 0; padding: 18px 22px 110px; overflow: hidden;
+          font-size: 15.5px; line-height: 22px; color: #1C1C1E; }
+  .page h1 { font-size: 24px; line-height: 30px; font-weight: 700; margin-bottom: 10px; }
+  .page ol { padding-left: 0; list-style: none; counter-reset: n; }
+  .page li { counter-increment: n; position: relative; padding-left: 30px; margin-top: 12px; }
+  .page li::before { content: counter(n); position: absolute; left: 0; top: 1px; width: 20px; height: 20px; border-radius: 10px;
+                     background: #1C1C1E; color: #fff; font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; }
+  .page a { color: #007AFF; text-decoration: none; }
+  .page .gib { font: 11px/15px ui-monospace, Menlo, monospace; color: #6E6E73; background: #F2F2F7; border-radius: 8px;
+               padding: 6px 8px; margin-top: 6px; word-break: break-all; }
+  .page .honest { margin-top: 14px; padding-top: 12px; border-top: .5px solid #C6C6C8; }
+  .safari { position: absolute; left: 14px; right: 14px; bottom: 26px; height: 52px; border-radius: 26px; z-index: 6;
+            background: rgba(248,248,250,.94); box-shadow: 0 2px 14px rgba(0,0,0,.14), inset 0 0 0 .5px rgba(0,0,0,.1);
+            display: flex; align-items: center; justify-content: space-between; padding: 0 18px; font-size: 15px; color: #1C1C1E; }
+  .safari svg path { fill: none; stroke: #1C1C1E; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* ---------- icons ---------- */
+  .icons { display: flex; gap: 40px; flex-wrap: wrap; }
+  .icard { width: 300px; background: #fff; border-radius: 18px; padding: 24px; box-shadow: 0 6px 20px rgba(0,0,0,.08); }
+  .icard h3 { font-size: 15px; font-weight: 600; margin-top: 16px; }
+  .icard p { font-size: 13px; line-height: 1.45; color: #48484A; margin-top: 6px; }
+  .wall { margin-top: 16px; border-radius: 14px; padding: 18px 0 14px; display: flex; justify-content: space-around;
+          background: linear-gradient(160deg, #8FA7C9, #C9B7A6 70%, #D9C7B0); }
+  .app-ic { display: flex; flex-direction: column; align-items: center; gap: 5px; }
+  .app-ic span { font-size: 12px; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.35); }
+  .rec { display: inline-block; font-size: 11px; font-weight: 600; color: #fff; background: #1F2A7A; border-radius: 6px; padding: 2px 7px; margin-left: 6px; vertical-align: 2px; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Quick: design mockup v1 (2026-12-03)</h1>
+  <p>Home-screen web app, iPhone 390×844 pt, forced light. All in-app copy is Russian. Captions are English notes for us, not part of the UI.
+     Red dashed boxes in frame 1a show the 44×44 pt tap areas only; they are not drawn in the real app.</p>
+</header>
+
+<!-- ======================= 1. MAIN ======================= -->
+<h2 class="sec">1. Main screen: the sheet</h2>
+<div class="row">
+
+  <!-- 1a keyboard closed -->
+  <figure>
+    <div class="phone hit">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="app">
+        <div class="sheet">Купить: молоко, гречку, яблоки, батарейки для пульта
+
+Позвонить маме в субботу, спросить про рассаду
+
+Стоматолог — четверг, 16:30. Взять старый снимок
+
+Подарок сестре на день рождения: шарф или книгу? Посмотреть в книжном у метро
+
+Вернуть книгу в библиотеку до 15-го
+
+Полить цветы в среду и в субботу
+
+Тыквенный суп: тыква, морковь, имбирь, сливки, щепотка мускатного ореха
+
+Размер окна в спальне: 140 × 160 см
+
+Заказ 48213 — забрать в пункте выдачи до пятницы
+
+Спросить у врача про витамин D
+
+Фильм, который советовала подруга, — название в переписке
+
+Идея: полка над столом, чтобы убрать бумаги</div>
+        <div class="gutter">
+          <button class="arrow" aria-label="В конец"><svg width="22" height="22" viewBox="0 0 22 22"><path d="M5 8l6 6 6-6"/></svg></button>
+          <button class="arrow" aria-label="В начало"><svg width="22" height="22" viewBox="0 0 22 22"><path d="M5 14l6-6 6 6"/></svg></button>
+        </div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>1a · Keyboard closed, at the start.</b> One white sheet, no title, bars or placeholder. Arrows live in a 48 pt right-hand gutter of a non-scrolling frame (no <code>position: fixed</code>), matching her sketch: ⌄ top-right jumps to the <b>end</b>, ⌃ bottom-right jumps to the <b>start</b>. Text clips at the safe areas.</figcaption>
+  </figure>
+
+  <!-- 1b keyboard open -->
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="app kb-up">
+        <div class="sheet at-end"><div>Заказ 48213 — забрать в пункте выдачи до пятницы
+
+Спросить у врача про витамин D
+
+Фильм, который советовала подруга, — название в переписке
+
+Идея: полка над столом, чтобы убрать бумаги
+
+Кофе закончился, купить зёрна
+
+Показания счётчиков — передать 25-го
+
+Отнести куртку в химчистку
+
+Купить корм для кота<span class="caret"></span></div><div style="height:48px;flex:none"></div></div>
+        <div class="gutter">
+          <button class="arrow" aria-label="В конец"><svg width="22" height="22" viewBox="0 0 22 22"><path d="M5 8l6 6 6-6"/></svg></button>
+          <button class="arrow" aria-label="В начало"><svg width="22" height="22" viewBox="0 0 22 22"><path d="M5 14l6-6 6 6"/></svg></button>
+        </div>
+      </div>
+      <div class="acc">
+        <div class="pill"><svg width="16" height="16" viewBox="0 0 22 22"><path d="M5 14l6-6 6 6"/></svg><svg width="16" height="16" viewBox="0 0 22 22"><path d="M5 8l6 6 6-6"/></svg></div>
+        <div class="pill done"><svg width="18" height="18" viewBox="0 0 22 22"><path d="M5 11.5l4 4 8-9"/></svg></div>
+      </div>
+      <div class="kb">
+        <div class="pred"><span>«кота»</span><span>и</span><span>в</span></div>
+        <div class="krow"><div class="k">й</div><div class="k">ц</div><div class="k">у</div><div class="k">к</div><div class="k">е</div><div class="k">н</div><div class="k">г</div><div class="k">ш</div><div class="k">щ</div><div class="k">з</div><div class="k">х</div></div>
+        <div class="krow"><div class="k">ф</div><div class="k">ы</div><div class="k">в</div><div class="k">а</div><div class="k">п</div><div class="k">р</div><div class="k">о</div><div class="k">л</div><div class="k">д</div><div class="k">ж</div><div class="k">э</div></div>
+        <div class="krow"><div class="k s">⇧</div><div class="k">я</div><div class="k">ч</div><div class="k">с</div><div class="k">м</div><div class="k">и</div><div class="k">т</div><div class="k">ь</div><div class="k">б</div><div class="k">ю</div><div class="k s">⌫</div></div>
+        <div class="krow"><div class="k s">123</div><div class="k sp">Пробел</div><div class="k ret">Ввод</div></div>
+        <div class="kfoot"><span>🌐&#xFE0E;</span><span>🎙&#xFE0E;</span></div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>1b · Keyboard open, writing at the end.</b> The frame shrinks to the visible area (tracks <code>visualViewport</code>), so ⌃ sits just above the system form bar and ⌄ stays top-right; both stay reachable while typing. The form bar (greyed ⌃⌄ + ✓) is Safari's own and cannot be removed; its ✓ closes the keyboard. With the keyboard up, an arrow also moves the caret and keeps the keyboard up.</figcaption>
+  </figure>
+
+  <!-- 4 status -->
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1" opacity=".3"/><rect x="15" y="0" width="3" height="12" rx="1" opacity=".3"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="14" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="app">
+        <div class="sheet at-end"><div>Тыквенный суп: тыква, морковь, имбирь, сливки, щепотка мускатного ореха
+
+Размер окна в спальне: 140 × 160 см
+
+Заказ 48213 — забрать в пункте выдачи до пятницы
+
+Спросить у врача про витамин D
+
+Фильм, который советовала подруга, — название в переписке
+
+Идея: полка над столом, чтобы убрать бумаги
+
+Кофе закончился, купить зёрна
+
+Показания счётчиков — передать 25-го
+
+Отнести куртку в химчистку
+
+Купить корм для кота
+<div class="quiet">Копия не обновлялась 5 дней. На телефоне всё сохранено — нужен интернет.</div></div><div class="spacer"></div></div>
+        <div class="gutter">
+          <button class="arrow" aria-label="В конец"><svg width="22" height="22" viewBox="0 0 22 22"><path d="M5 8l6 6 6-6"/></svg></button>
+          <button class="arrow" aria-label="В начало"><svg width="22" height="22" viewBox="0 0 22 22"><path d="M5 14l6-6 6 6"/></svg></button>
+        </div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>4 · Backup status (rare).</b> Normally <b>nothing</b> is shown: the note is saved on the phone first, and being offline is fine. Only when changes have not reached the online copy for 3+ days does one grey line appear <i>after</i> the end of the text: where ⌄ takes her and where she writes. Not editable, never part of the note, gone after the next successful copy. Also shows "to the end": the last line plus clean space below to write in.</figcaption>
+  </figure>
+</div>
+
+<!-- ======================= 2. SETUP ======================= -->
+<h2 class="sec">2. First launch: create the backup password (once)</h2>
+<div class="row">
+
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="form">
+        <h1>Чтобы записи<br>не потерялись</h1>
+        <p class="lead">Quick хранит копию ваших записей в интернете. Копия закрыта паролем — знать его будете только вы.</p>
+        <div class="group">
+          <div class="field"><label>Имя</label><span class="v">Quick</span></div>
+          <div class="field"><label>Пароль</label><span class="v ph">iPhone предложит сам</span></div>
+        </div>
+        <p class="note">iPhone придумает надёжный пароль и сохранит его в приложении «Пароли». Запоминать ничего не нужно.</p>
+        <div class="btn">Готово</div>
+        <div class="link">У меня уже есть копия</div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>2a · Setup.</b> A real username + password form: "Имя" is a read-only field prefilled with <code>Quick</code> (<code>autocomplete=username</code>), so the saved entry in Passwords is named sensibly; the password field is <code>autocomplete=new-password</code>. Tapping it brings up iOS's own offer (2b). Works offline; the first copy uploads later.</figcaption>
+  </figure>
+
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="form">
+        <h1>Чтобы записи<br>не потерялись</h1>
+        <p class="lead">Quick хранит копию ваших записей в интернете. Копия закрыта паролем — знать его будете только вы.</p>
+        <div class="group">
+          <div class="field"><label>Имя</label><span class="v">Quick</span></div>
+          <div class="field strong"><label>Пароль</label><span class="v">xumgo3-tekxeb-Mizpyb <small>Надежный</small></span></div>
+        </div>
+        <p class="note">iPhone придумает надёжный пароль и сохранит его в приложении «Пароли». Запоминать ничего не нужно.</p>
+      </div>
+      <div class="sp-sheet">
+        <div class="key"><svg width="24" height="24" viewBox="0 0 24 24"><circle cx="8" cy="12" r="4" fill="none" stroke="#fff" stroke-width="2.4"/><path d="M12 12h9M18 12v3.5M21 12v2.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg></div>
+        <p>Надежный пароль будет сохранен в приложении «Пароли» и будет вводиться автоматически на всех ваших устройствах.</p>
+        <div class="b1">Использовать надежный пароль</div>
+        <div class="b2">Выбрать свой пароль</div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>2b · iOS offers a strong password.</b> The yellow field and the bottom sheet are <b>iOS system UI</b> (approximate drawing, wording is Apple's). She taps the blue button, then «Готово» in our form; Safari confirms saving to Passwords. Next: the empty sheet with the keyboard up.</figcaption>
+  </figure>
+</div>
+
+<!-- ======================= 3. RESTORE ======================= -->
+<h2 class="sec">3. Restore on a new phone</h2>
+<div class="row">
+
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="back"><svg width="12" height="20" viewBox="0 0 12 20"><path d="M10 2L2 10l8 8"/></svg>Назад</div>
+      <div class="form">
+        <h1>Вернуть записи</h1>
+        <p class="lead">Введите пароль от копии. Он лежит в приложении «Пароли» — iPhone подставит его сам.</p>
+        <div class="group">
+          <div class="field"><label>Имя</label><span class="v">Quick</span></div>
+          <div class="field"><label>Пароль</label><span class="v on"><span class="caret"></span></span></div>
+        </div>
+        <div class="btn">Вернуть записи</div>
+      </div>
+      <div class="kb">
+        <div class="qt"><svg width="16" height="16" viewBox="0 0 24 24"><circle cx="8" cy="12" r="4" fill="none" stroke="#1C1C1E" stroke-width="2.4"/><path d="M12 12h9M18 12v3.5M21 12v2.5" fill="none" stroke="#1C1C1E" stroke-width="2.4" stroke-linecap="round"/></svg><b>Quick</b><small>— из «Паролей»</small></div>
+        <div class="krow"><div class="k">q</div><div class="k">w</div><div class="k">e</div><div class="k">r</div><div class="k">t</div><div class="k">y</div><div class="k">u</div><div class="k">i</div><div class="k">o</div><div class="k">p</div></div>
+        <div class="krow mid" style="padding:0 18px"><div class="k">a</div><div class="k">s</div><div class="k">d</div><div class="k">f</div><div class="k">g</div><div class="k">h</div><div class="k">j</div><div class="k">k</div><div class="k">l</div></div>
+        <div class="krow"><div class="k s">⇧</div><div class="k">z</div><div class="k">x</div><div class="k">c</div><div class="k">v</div><div class="k">b</div><div class="k">n</div><div class="k">m</div><div class="k s">⌫</div></div>
+        <div class="krow"><div class="k s">123</div><div class="k sp">space</div><div class="k ret">Готово</div></div>
+        <div class="kfoot"><span>🌐&#xFE0E;</span><span></span></div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>3a · Restore.</b> Reached from «У меня уже есть копия». Password field is <code>autocomplete=current-password</code>; iOS offers the saved «Quick» entry above the keyboard (system UI). The button sits right under the field so the keyboard never hides it. While it works: «Возвращаю…», then the sheet with her notes.</figcaption>
+  </figure>
+
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="back"><svg width="12" height="20" viewBox="0 0 12 20"><path d="M10 2L2 10l8 8"/></svg>Назад</div>
+      <div class="form">
+        <h1>Вернуть записи</h1>
+        <p class="lead">Введите пароль от копии. Он лежит в приложении «Пароли» — iPhone подставит его сам.</p>
+        <div class="group">
+          <div class="field"><label>Имя</label><span class="v">Quick</span></div>
+          <div class="field"><label>Пароль</label><span class="v on">••••••••••••••••••••</span></div>
+        </div>
+        <p class="err">Пароль не подошёл. Выберите в подсказке пароль для «Quick» и попробуйте ещё раз.</p>
+        <div class="btn">Вернуть записи</div>
+      </div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>3b · Wrong password.</b> One red line under the field; the typed password stays so she can retry. Nothing is lost by trying again, so no counters or lockouts. The same message covers "no copy found" (the copy is found by the password itself, so the two cases look the same).</figcaption>
+  </figure>
+</div>
+
+<!-- ======================= 5. CHECK PAGE ======================= -->
+<h2 class="sec">5. Separate page: how to check that only she can read</h2>
+<div class="row">
+  <figure>
+    <div class="phone">
+      <div class="di"></div>
+      <div class="sb"><span>9:41</span><span class="ic"><svg width="18" height="12" viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="16" height="12" viewBox="0 0 16 12"><path d="M8 2.3c2.3 0 4.4.9 6 2.4l1.1-1.1A10 10 0 0 0 8 .7 10 10 0 0 0 .9 3.6L2 4.7a8.5 8.5 0 0 1 6-2.4Zm0 3.2c1.4 0 2.7.5 3.7 1.4l1.1-1.1A7 7 0 0 0 8 3.9a7 7 0 0 0-4.8 1.9l1.1 1.1c1-.9 2.3-1.4 3.7-1.4Zm0 3.2c.6 0 1.1.2 1.5.6L8 10.8 6.5 9.3c.4-.4.9-.6 1.5-.6Z"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="#000" opacity=".4"/><rect x="2" y="2" width="20" height="9" rx="2"/><path d="M25 4.5v4c.8-.3 1.3-1.1 1.3-2s-.5-1.7-1.3-2Z" opacity=".4"/></svg></span></div>
+      <div class="page">
+        <h1>Как проверить, что читать можете только вы</h1>
+        <p>Записи закрываются паролем прямо на вашем iPhone. В интернет уходит только закрытая копия.</p>
+        <ol>
+          <li><b>Пароль знаете только вы.</b> Его придумал ваш iPhone, и он хранится в приложении «Пароли». Никуда он не отправляется.</li>
+          <li><b>Копия в интернете — набор знаков.</b> <a href="#">Посмотреть копию</a> — вместо записей там такое:
+            <div class="gib">AE3kQ9vZ1x7Lr0pT8m2WcYbN5sFh0dG4uJq6oKz…</div></li>
+          <li><b>Код открыт и короткий.</b> Всё приложение — один небольшой файл. <a href="#">Открыть код</a></li>
+          <li><b>Спросите другого.</b> Перешлите ссылку на код знакомому программисту или любому ИИ-помощнику и спросите: «Может ли кто-то, кроме меня, прочитать мои записи?»</li>
+        </ol>
+        <p class="honest"><b>Честно о будущем.</b> Обновление приложения может это изменить — обещать обратное нельзя. Поэтому каждое изменение публикуется открыто, с датой, и все проверки можно повторить в любой день. <a href="#">Список изменений</a></p>
+      </div>
+      <div class="safari"><svg width="12" height="20" viewBox="0 0 12 20"><path d="M10 2L2 10l8 8"/></svg><span>quick · проверка</span><svg width="20" height="20" viewBox="0 0 20 20"><path d="M3 10h.01M10 10h.01M17 10h.01" stroke-width="3.2"/></svg></div>
+      <div class="home"></div>
+    </div>
+    <figcaption><b>5 · «Как проверить…»</b> Lives at its own address (e.g. <code>/check</code>), opened in Safari from a link the owner sends; <b>not linked from the app</b>. About 130 words. Plain claims she can verify herself, and an honest line about updates. The three links point at the raw stored copy, the source file and the public change history.</figcaption>
+  </figure>
+
+  <!-- ======================= 6. ICONS ======================= -->
+  <div>
+    <h2 class="sec" style="margin-top:0">6. Home-screen icon: three options</h2>
+    <div class="icons">
+
+      <div class="icard">
+        <svg width="180" height="180" viewBox="0 0 1024 1024" aria-label="Icon option 1">
+          <rect width="1024" height="1024" rx="230" fill="#FBFAF7"/>
+          <path d="M300 362h320M300 462h380M300 562h260M300 662h340" stroke="#C9C7C2" stroke-width="34" stroke-linecap="round"/>
+          <path d="M720 190l50 50 50-50" fill="none" stroke="#1F2A7A" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M720 834l50-50 50 50" fill="none" stroke="#1F2A7A" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h3>1 · Her sketch <span class="rec">recommended</span></h3>
+        <p>The sheet with her own ⌄ top-right and ⌃ bottom-right, in her pen's ink blue (#1F2A7A), a few grey lines of text. It is her drawing and shows what the app does; nothing else on the home screen looks like it.</p>
+        <div class="wall">
+          <div class="app-ic"><svg width="60" height="60" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="#FBFAF7"/><path d="M300 362h320M300 462h380M300 562h260M300 662h340" stroke="#C9C7C2" stroke-width="34" stroke-linecap="round"/><path d="M720 190l50 50 50-50" fill="none" stroke="#1F2A7A" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/><path d="M720 834l50-50 50 50" fill="none" stroke="#1F2A7A" stroke-width="56" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Quick</span></div>
+          <div class="app-ic"><svg width="60" height="60" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="#F5F3EF"/><circle cx="512" cy="512" r="150" fill="#1C1C1E"/></svg><span>Note</span></div>
+        </div>
+      </div>
+
+      <div class="icard">
+        <svg width="180" height="180" viewBox="0 0 1024 1024" aria-label="Icon option 2">
+          <rect width="1024" height="1024" rx="230" fill="#F5F3EF"/>
+          <circle cx="492" cy="492" r="232" fill="none" stroke="#1C1C1E" stroke-width="104"/>
+          <path d="M610 610l190 190" stroke="#1C1C1E" stroke-width="104" stroke-linecap="round"/>
+        </svg>
+        <h3>2 · The letter Q</h3>
+        <p>A heavy round Q with a long, fast tail, in Note's colours (#1C1C1E on #F5F3EF). Reads "Quick" instantly at 60 px, but says nothing about notes.</p>
+        <div class="wall">
+          <div class="app-ic"><svg width="60" height="60" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="#F5F3EF"/><circle cx="492" cy="492" r="232" fill="none" stroke="#1C1C1E" stroke-width="104"/><path d="M610 610l190 190" stroke="#1C1C1E" stroke-width="104" stroke-linecap="round"/></svg><span>Quick</span></div>
+          <div class="app-ic"><svg width="60" height="60" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="#F5F3EF"/><circle cx="512" cy="512" r="150" fill="#1C1C1E"/></svg><span>Note</span></div>
+        </div>
+      </div>
+
+      <div class="icard">
+        <svg width="180" height="180" viewBox="0 0 1024 1024" aria-label="Icon option 3">
+          <rect width="1024" height="1024" rx="230" fill="#F5F3EF"/>
+          <circle cx="620" cy="512" r="150" fill="#E5533D"/>
+          <path d="M210 432h200M150 512h230M230 592h180" stroke="#E5533D" stroke-width="40" stroke-linecap="round" opacity=".55"/>
+        </svg>
+        <h3>3 · The full stop, in a hurry</h3>
+        <p>Note's full stop with speed lines, in one warm accent (#E5533D) so the two siblings are told apart. Family look, but next to Note it may read as "another Note".</p>
+        <div class="wall">
+          <div class="app-ic"><svg width="60" height="60" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="#F5F3EF"/><circle cx="620" cy="512" r="150" fill="#E5533D"/><path d="M210 432h200M150 512h230M230 592h180" stroke="#E5533D" stroke-width="40" stroke-linecap="round" opacity=".55"/></svg><span>Quick</span></div>
+          <div class="app-ic"><svg width="60" height="60" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="#F5F3EF"/><circle cx="512" cy="512" r="150" fill="#1C1C1E"/></svg><span>Note</span></div>
+        </div>
+      </div>
+
+    </div>
+    <p style="font-size:13px;color:#48484A;margin-top:18px;max-width:980px;line-height:1.45">Each option shown at 180 px and at 60 px on a sample wallpaper next to the existing Note icon (the full stop). Home-screen web apps take one opaque PNG (<code>apple-touch-icon</code>, 180×180); iOS adds the rounded mask itself.</p>
+  </div>
+</div>
+
+</body>
+</html>
