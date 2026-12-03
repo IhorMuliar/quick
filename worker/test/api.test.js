@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { call, envelope, newId, newToken, put, seedAuth, seedVersion, T0, testEnv } from "./helpers.js";
+import { call, envelope, listKeys, newId, newToken, put, seedAuth, seedVersion, T0, testEnv } from "./helpers.js";
 
 describe("write and read", () => {
   it("round-trips the exact bytes through head, /v/:key, /list and /look", async () => {
@@ -21,7 +21,7 @@ describe("write and read", () => {
     expect(new Uint8Array(await byKey.arrayBuffer())).toEqual(body);
 
     const list = await (await call(`/v1/n/${id}/list`)).json();
-    expect(list.versions).toEqual([{ key, at: T0, size: body.length, keep: false }]);
+    expect(list).toEqual({ head: key, versions: [{ key, at: T0, size: body.length, keep: false }] });
 
     const look = await call(`/v1/n/${id}/look`, { origin: null });
     expect(look.status).toBe(200);
@@ -35,7 +35,7 @@ describe("write and read", () => {
     expect((await call(`/v1/n/${id}`)).status).toBe(404);
     expect((await call(`/v1/n/${id}/look`)).status).toBe(404);
     expect((await call(`/v1/n/${id}/v/0000000000001-0123456789abcdef`)).status).toBe(404);
-    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ head: null, versions: [] });
   });
 
   it("never overwrites: each PUT is a new version and all stay readable", async () => {
@@ -53,11 +53,83 @@ describe("write and read", () => {
     }
   });
 
-  it("stores Quick-Keep uploads as pinned -k versions", async () => {
+});
+
+describe("head pointer under concurrency", () => {
+  // Every failed head move means another writer moved it, so HEAD_TRIES (8) parallel writers always finish.
+  it("8 parallel PUTs from one parent: one wins, the rest are conflicts, all stored and chained", async () => {
     const id = newId();
-    const { key } = await (await put(id, newToken(), { keep: "1" })).json();
-    expect(key).toMatch(/-k$/);
-    expect((await (await call(`/v1/n/${id}/list`)).json()).versions[0].keep).toBe(true);
+    const token = newToken();
+    const { key: base } = await (await put(id, token, { now: T0 })).json();
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => put(id, token, { parent: base, body: envelope(16384, i + 1), now: T0 + 1 })),
+    );
+    expect(results.map((r) => r.status)).toEqual(Array(8).fill(201));
+    const puts = await Promise.all(results.map((r) => r.json()));
+    expect(puts.filter((p) => !p.conflict)).toEqual([expect.objectContaining({ prevHead: base })]);
+    // Each write replaced a different head: the prevHeads form one chain from base.
+    const head = (await call(`/v1/n/${id}`)).headers.get("Quick-Key");
+    const keys = puts.map((p) => p.key);
+    expect(new Set(puts.map((p) => p.prevHead))).toEqual(new Set([base, ...keys.filter((k) => k !== head)]));
+    expect(keys).toContain(head);
+    // Every branch stays retrievable.
+    const listed = await listKeys(id);
+    for (const k of [base, ...keys]) expect(listed).toContain(k);
+  });
+
+  it("a stale parent is stored, flagged, and becomes the head; the other branch stays readable", async () => {
+    const id = newId();
+    const token = newToken();
+    const a = await (await put(id, token, { now: T0 })).json();
+    const b = await (await put(id, token, { parent: a.key, now: T0 + 1 })).json();
+    const c = await (await put(id, token, { parent: a.key, now: T0 + 2 })).json();
+    expect(c).toEqual({ key: c.key, prevHead: b.key, conflict: true });
+    expect((await call(`/v1/n/${id}`)).headers.get("Quick-Key")).toBe(c.key);
+    expect((await call(`/v1/n/${id}/v/${b.key}`)).status).toBe(200);
+  });
+
+  it("falls back to the newest unpinned version for ids written before the pointer existed", async () => {
+    const id = newId();
+    const token = newToken();
+    await seedAuth(id, token);
+    const old = await seedVersion(id, T0 - 2000);
+    await seedVersion(id, T0 - 1000, true);
+    expect((await call(`/v1/n/${id}`)).headers.get("Quick-Key")).toBe(old);
+    const res = await (await put(id, token, { parent: old })).json();
+    expect(res).toMatchObject({ prevHead: old, conflict: false });
+    expect(await env.BUCKET.get(`n/${id}/head`)).not.toBeNull();
+  });
+});
+
+describe("pinned versions (Quick-Keep: 1)", () => {
+  it("are stored as -k, reported as pinned, and never move the head", async () => {
+    const id = newId();
+    const token = newToken();
+    const a = await (await put(id, token, { now: T0 })).json();
+    const pin = await put(id, token, { keep: "1", parent: a.key, now: T0 + 1 });
+    expect(pin.status).toBe(201);
+    const p = await pin.json();
+    expect(p).toEqual({ key: p.key, pinned: true });
+    expect(p.key).toMatch(/-k$/);
+
+    expect((await call(`/v1/n/${id}`)).headers.get("Quick-Key")).toBe(a.key);
+    const list = await (await call(`/v1/n/${id}/list`)).json();
+    expect(list.head).toBe(a.key);
+    expect(list.versions[0]).toMatchObject({ key: p.key, keep: true });
+
+    // The next normal save still descends from a, not from the pin.
+    const b = await (await put(id, token, { parent: a.key, now: T0 + 2 })).json();
+    expect(b).toMatchObject({ prevHead: a.key, conflict: false });
+  });
+
+  it("a pin from another device does not hide that device's conflict", async () => {
+    const id = newId();
+    const token = newToken();
+    const a = await (await put(id, token, { now: T0 })).json();
+    const b = await (await put(id, token, { parent: a.key, now: T0 + 1 })).json(); // device B
+    await put(id, token, { keep: "1", parent: a.key, now: T0 + 2 }); // device A pins, unaware of b
+    const c = await (await put(id, token, { parent: a.key, now: T0 + 3 })).json();
+    expect(c).toMatchObject({ prevHead: b.key, conflict: true });
   });
 });
 
@@ -99,7 +171,7 @@ describe("body checks (blank, truncated, size)", () => {
   ])("rejects %s with 400 and stores nothing", async (_, body) => {
     const id = newId();
     expect((await put(id, token, { body })).status).toBe(400);
-    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+    expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toEqual([]);
     expect(await env.BUCKET.get(`n/${id}/auth`)).toBeNull();
   });
 
@@ -133,7 +205,7 @@ describe("malformed requests", () => {
     expect((await call(`/v1/n/${id}`, { method: "POST" })).status).toBe(405);
     expect((await call(`/v1/n/${id}`, { method: "DELETE" })).status).toBe(405);
     expect((await call(`/v1/n/${id}/list`, { method: "PUT" })).status).toBe(405);
-    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+    expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toEqual([]);
   });
 });
 
@@ -158,7 +230,7 @@ describe("CORS", () => {
       expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
       expect((await call(`/v1/n/${id}`, { origin, method: "OPTIONS" })).status).toBe(403);
     }
-    expect(await (await call(`/v1/n/${id}/list`)).json()).toEqual({ versions: [] });
+    expect((await (await call(`/v1/n/${id}/list`)).json()).versions).toEqual([]);
   });
 
   it("allows http://localhost:* only when DEV=1", async () => {

@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { DAY, listKeys, newId, newToken, put, seedAuth, seedVersion, T0 } from "./helpers.js";
+import { call, DAY, listKeys, newId, newToken, put, seedAuth, seedVersion, T0 } from "./helpers.js";
 
 async function r2Keys(prefix) {
   const keys = [];
@@ -14,7 +14,7 @@ async function r2Keys(prefix) {
 }
 
 describe("pruning after a PUT", () => {
-  it("keeps the newest 100, the newest per day and every -k for 365 days, nothing else", async () => {
+  it("keeps the newest 100, the newest per day for 365 days and every -k forever, nothing else", async () => {
     const id = newId();
     const token = newToken();
     await seedAuth(id, token);
@@ -43,8 +43,8 @@ describe("pruning after a PUT", () => {
     for (const [d, k] of dailyNewest) expect(kept.has(k)).toBe(d <= 365);
     for (const k of olderSameDay) expect(kept.has(k)).toBe(false);
     expect(kept.has(pinnedRecent)).toBe(true);
-    expect(kept.has(pinnedOld)).toBe(false);
-    expect(kept.size).toBe(100 + 365 + 1);
+    expect(kept.has(pinnedOld)).toBe(true);
+    expect(kept.size).toBe(100 + 365 + 2);
 
     // auth and anything not named like a version are never touched
     expect(await r2Keys(`n/${id}/`)).toEqual(expect.arrayContaining([`n/${id}/auth`, `n/${id}/v/readme.txt`, `n/${id}/other`]));
@@ -63,6 +63,18 @@ describe("pruning after a PUT", () => {
     expect(kept).toContain(pinned);
     expect(kept).not.toContain(plain);
     expect(kept).toHaveLength(101);
+  });
+
+  it("never prunes the head, even when 100 newer pins exist", async () => {
+    const id = newId();
+    const token = newToken();
+    const { key: head } = await (await put(id, token, { now: T0 - 500 * DAY })).json();
+    for (let i = 0; i < 150; i++) await seedVersion(id, T0 - 400 * DAY - i * 1000);
+    for (let i = 0; i < 120; i++) await put(id, token, { keep: "1", now: T0 + i });
+    const kept = await listKeys(id);
+    expect(kept).toContain(head);
+    expect(kept).toHaveLength(1 + 100 + 120); // head is older than the newest 100 unpinned
+    expect((await call(`/v1/n/${id}`)).headers.get("Quick-Key")).toBe(head);
   });
 
   it("never prunes the newest, even if all history is older than 365 days", async () => {

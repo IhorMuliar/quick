@@ -14,6 +14,7 @@ const KEEP_NEWEST = 100;
 const KEEP_DAYS = 365;
 const DAY_MS = 86_400_000;
 const MAX_MS = 9_999_999_999_999;
+const HEAD_TRIES = 8; // a failed try means another write won, so this serves 8 simultaneous writers
 
 const ID_RE = /^[0-9a-f]{32}$/; // 128-bit id, lowercase hex
 const TOKEN_RE = /^Bearer ([0-9a-f]{64})$/; // 256-bit write token, lowercase hex
@@ -44,7 +45,10 @@ export async function handle(request, env, now) {
 
     if (request.method === "PUT" && !view && key === undefined) return await put(request, env, id, now, reply);
     if (request.method !== "GET") return reply("Method not allowed\n", 405);
-    if (view === "list") return reply(json({ versions: await listVersions(env, id) }), 200, JSON_TYPE);
+    if (view === "list") {
+      const [head, versions] = await Promise.all([readHead(env, id), listVersions(env, id)]);
+      return reply(json({ head: head.key, versions }), 200, JSON_TYPE);
+    }
     return await read(env, id, key, view === "look", reply);
   } catch {
     return reply("Server error\n", 500);
@@ -85,7 +89,7 @@ const json = (value) => JSON.stringify(value);
 // ---- Reads: anyone holding the id may read the ciphertext. ----
 
 async function read(env, id, key, look, reply) {
-  key ??= (await listVersions(env, id, 1))[0]?.key;
+  key ??= (await readHead(env, id)).key;
   const object = key && (await env.BUCKET.get(`n/${id}/v/${key}`));
   if (!object) return reply("Not found\n", 404);
   const bytes = new Uint8Array(await object.arrayBuffer());
@@ -143,17 +147,42 @@ async function put(request, env, id, now, reply) {
     if (!winner || (await winner.text()) !== tokenHash) return reply("Wrong write token\n", 403);
   }
 
-  const prevHead = (await listVersions(env, id, 1))[0]?.key ?? null;
-  const key = makeKey(now, keepHeader === "1");
+  // A pin is a side copy: stored and never pruned, but it never becomes the head.
+  const pinned = keepHeader === "1";
+  const key = makeKey(now, pinned);
+  let head = await readHead(env, id);
   const written = await env.BUCKET.put(`n/${id}/v/${key}`, body, { onlyIf: { etagDoesNotMatch: "*" } });
   if (!written) return reply("Version name collision, retry\n", 503);
+
+  let prevHead;
+  if (!pinned) {
+    // Move the head pointer atomically: the put succeeds only if nobody moved it
+    // since we read it. On a lost race, re-read and go again; the version is
+    // already stored, so retrying only decides what it reports as prevHead.
+    for (let i = 0; i < HEAD_TRIES && prevHead === undefined; i++) {
+      if (i) head = await readHead(env, id);
+      if (await env.BUCKET.put(`n/${id}/head`, key, { onlyIf: head.onlyIf })) prevHead = head.key;
+    }
+    if (prevHead === undefined) return reply("Busy, retry\n", 503);
+  }
 
   try {
     await prune(env, id, now, key);
   } catch {
     // The write succeeded; a failed prune only means more copies are kept.
   }
-  return reply(json({ key, prevHead, conflict: parent !== (prevHead ?? "") }), 201, JSON_TYPE);
+  const result = pinned ? { key, pinned: true } : { key, prevHead, conflict: parent !== (prevHead ?? "") };
+  return reply(json(result), 201, JSON_TYPE);
+}
+
+// The head is the key stored in n/<id>/head, plus the condition under which it
+// may be replaced. Ids written before the pointer existed fall back to their
+// newest unpinned version.
+async function readHead(env, id) {
+  const object = await env.BUCKET.get(`n/${id}/head`);
+  if (object) return { key: await object.text(), onlyIf: { etagMatches: object.etag } };
+  const key = (await listVersions(env, id)).find((v) => !v.keep)?.key ?? null;
+  return { key, onlyIf: { etagDoesNotMatch: "*" } };
 }
 
 // <9999999999999 - serverMs>-<16 hex random>[-k]: newest sorts first, names are unique.
@@ -197,25 +226,25 @@ async function readCapped(request) {
 
 // ---- Pruning: the only code that deletes anything. ----
 // Runs only after a successful PUT, for that id only. Keeps:
-//   - the newest 100 versions (so always the newest, and the one just written),
-//   - the newest version of each UTC day within the last 365 days,
-//   - every -k (pre-deletion) version within the last 365 days.
+//   - every pinned (-k) version, forever,
+//   - the head and the version just written,
+//   - the newest 100 unpinned versions,
+//   - the newest unpinned version of each UTC day within the last 365 days.
 // Skipped entirely while any version is dated later than now.
-// Never touches n/<id>/auth or any name that does not match KEY_RE.
+// Never touches n/<id>/auth, n/<id>/head or any name that does not match KEY_RE.
 async function prune(env, id, now, justWritten) {
   const all = await listVersions(env, id);
   if (all.some((v) => v.at > now)) return;
-  const keep = new Set(all.slice(0, KEEP_NEWEST).map((v) => v.key));
-  keep.add(justWritten);
+  const plain = all.filter((v) => !v.keep);
+  const keep = new Set(plain.slice(0, KEEP_NEWEST).map((v) => v.key));
+  keep.add(justWritten).add((await readHead(env, id)).key);
   const days = new Set();
-  for (const v of all) {
-    if (now - v.at > KEEP_DAYS * DAY_MS) continue;
+  for (const v of plain) {
     const day = Math.floor(v.at / DAY_MS);
-    if (!days.has(day)) keep.add(v.key);
+    if (now - v.at <= KEEP_DAYS * DAY_MS && !days.has(day)) keep.add(v.key);
     days.add(day);
-    if (v.keep) keep.add(v.key);
   }
-  const doomed = all.filter((v) => !keep.has(v.key)).map((v) => `n/${id}/v/${v.key}`);
+  const doomed = plain.filter((v) => !keep.has(v.key)).map((v) => `n/${id}/v/${v.key}`);
   for (let i = 0; i < doomed.length; i += 1000) await env.BUCKET.delete(doomed.slice(i, i + 1000));
 }
 
