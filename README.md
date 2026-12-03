@@ -88,7 +88,7 @@ From [storage-design.md §8](docs/storage-design.md), plus what this build adds:
 
 - **Lost typing:** whatever came after the last upload, on icon deletion, phone loss or a WebKit wipe.
 - **No background backup; the phone copy is plaintext.**
-- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation. The setup checks refuse only obvious passwords: a passphrase she makes up herself can still fall to a determined guess. iOS's suggested password is the safe choice.
+- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation. Setup accepts any password, so a short or common one can be guessed offline by anyone who sees the id. iOS's suggested password is the safe choice.
 - **Metadata is visible:** id, times, size bucket, IP, user agent, the "big deletion" bit.
 - **Forgotten password plus lost phone** loses the backup.
 - **No merge:** devices keep each other's text as versions.

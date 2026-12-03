@@ -36,7 +36,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 **Salt:** a per-app constant is forced, because a new phone knows only the password. So `id` lets anyone who sees it guess offline: **secrecy rests on password strength alone.** iOS's suggested password has ~71 bits, out of reach at 10⁶ rounds per guess.
 
-**Setup form:** a `username` field (prefilled «Quick») and two `new-password` fields. Every password, also one in iOS's format (three groups of six letters and digits, one capital, one digit), is refused if it contains a common word (a short list incl. `password`, `пароль`, `qwerty`, `йцукен`, `1234`, also in leet or Latin-layout spelling), long repeats, 4 characters stepping by ±1 (`abcd`, `4321`) or 5 neighbouring keys of a keyboard row. Beyond that, a password in iOS's format only needs 6+ different characters (its random syllables repeat letters); any other needs 20+ characters, 10+ different ones and ~70 bits by a rough estimate (each character counts log₂ of its alphabet, except ±1 steps). Each refusal has its own plain Russian line; a refused password in iOS's format asks her to pick another suggestion. A test vector freezes the constants; the salt string is only a label and keeps its old host name.
+**Setup form:** a `username` field (prefilled «Quick») and two `new-password` fields. Any non-empty password is accepted, as long as both fields match (the owner removed the strength rules on 2026-12-03). `passwordProblem()` in crypto.js is kept and tested but not called. A test vector freezes the constants; the salt string is only a label and keeps its old host name.
 
 **On the phone:** only `meta.key` is kept, never the password. If it is lost, backup pauses until she re-enters the password; editing continues.
 
@@ -134,7 +134,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 - **Lost typing:** whatever came after the last upload, on icon deletion, phone loss or a WebKit wipe.
 - **No background backup; the phone copy is plaintext.**
-- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation. The checks only stop obvious passwords: a passphrase she chose herself (or one typed in iOS's format) can still fall to a determined guesser with good word lists. iOS's suggested password is the safe choice, and the setup form says so.
+- **Password strength alone protects the backup**, and the constant salt allows Quick-specific precomputation. Setup accepts any password, so a short or common one can be guessed offline by anyone who sees the id (Cloudflare, the developer). iOS's suggested password is the safe choice.
 - **Metadata is visible** (§3).
 - **Forgotten password plus lost phone** loses the backup.
 - **No merge:** devices keep each other's text as versions.
