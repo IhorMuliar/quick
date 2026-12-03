@@ -3,7 +3,7 @@
 The backup service for Quick. It stores encrypted envelopes that the phone made
 with a key derived from her password, and hands them back. It never receives
 the password or the key, never decrypts, and logs nothing. The whole service is
-[`src/index.js`](src/index.js), about 240 lines with no dependencies.
+[`src/index.js`](src/index.js), about 280 lines with no dependencies.
 Design: [`../docs/storage-design.md`](../docs/storage-design.md), section 3.
 
 ## Endpoints
@@ -13,22 +13,28 @@ name (see below).
 
 | Request | Answer |
 |---|---|
-| `PUT /v1/n/:id` | Stores the body as a new version. `201 {key, prevHead, conflict}` |
-| `GET /v1/n/:id` | Newest envelope (`application/octet-stream`, header `Quick-Key`), or 404 |
+| `PUT /v1/n/:id` | Stores the body as a new version and makes it the head: `201 {key, prevHead, conflict}`. With `Quick-Keep: 1`: stores a pinned version, head untouched: `201 {key, pinned: true}` |
+| `GET /v1/n/:id` | The head's envelope (`application/octet-stream`, header `Quick-Key`), or 404 |
 | `GET /v1/n/:id/v/:key` | That version, or 404 |
-| `GET /v1/n/:id/list` | `{versions: [{key, at, size, keep}]}`, newest first; `at` is server ms |
-| `GET /v1/n/:id/look` | Plain text: the newest envelope in base64. The evidence page: open it in Safari and see gibberish |
+| `GET /v1/n/:id/list` | `{head, versions: [{key, at, size, keep}]}`, newest first; `at` is server ms; `head` is a key or null |
+| `GET /v1/n/:id/look` | Plain text: the head's envelope in base64. The evidence page: open it in Safari and see gibberish |
 
 PUT headers:
 
 - `Authorization: Bearer <writeToken>`: 64 lowercase hex characters (256 bits).
   The first PUT for an id stores `SHA-256(token bytes)` as `n/<id>/auth`; later
-  PUTs must match. Missing or malformed: 401. Wrong: 403.
+  PUTs must match. Missing or malformed: 401. Wrong: 403. The stored hash is
+  compared with `crypto.subtle.timingSafeEqual` over the 32-byte digests.
 - `Quick-Parent: <key>`: the head the phone last saw; empty or absent for the
-  first upload. `conflict` is true when it differs from the actual previous
-  head. The write is stored either way; nothing is rejected for a conflict.
+  first upload. `prevHead` is the head this write replaced (null if none) and
+  `conflict` is true when it differs from `Quick-Parent`. A conflicting write
+  is stored and still becomes the head; the head it replaced stays readable
+  under `prevHead`, so the phone can fetch it and keep it. Nothing is rejected
+  for a conflict.
 - `Quick-Keep: 1` (optional): the phone is re-uploading the previous text
-  before a blank or halving save. Stored as a pinned `-k` version.
+  before a blank or halving save. Stored as a pinned `-k` version that never
+  becomes the head, never changes it, and is never pruned. `Quick-Parent` is
+  validated but otherwise ignored; the answer has no `prevHead`/`conflict`.
 
 Body: `0x01 | IV(12) | AES-GCM ciphertext (incl. 16-byte tag)`, where the
 plaintext was padded to 16 KiB or a larger power of two. So the body length
@@ -36,13 +42,35 @@ must be `29 + 2^n` with `2^n >= 16384`. Anything else (empty, truncated,
 unpadded, other version byte) gets 400 and is not stored. Over 8 MiB: 413 (the
 largest accepted plaintext bucket is therefore 4 MiB).
 
-Reads need only the id. Errors are short plain text.
+Reads need only the id. Errors are short plain text. A PUT may get 503 after
+its version was stored (name collision, or the head could not be moved after
+8 tries); retrying is safe and only adds a copy.
+
+### The head
+
+`n/<id>/head` holds the head's key. A normal PUT first stores its version,
+then replaces the pointer with a conditional put (`onlyIf` the etag it read,
+or "does not exist yet"). If another write moved the pointer in between, it
+re-reads and tries again, up to 8 times. Each failed try means another write
+succeeded, so 8 simultaneous writers per id always finish; the phone has one
+request in flight. So every write reports exactly the head it replaced, and of
+two writes from the same parent only one gets `conflict: false`. Ids written
+before the pointer existed use their newest unpinned version as the head.
 
 ## Limits, CORS, logs
 
-- 120 requests per minute per IP (all requests) and 30 PUTs per minute per id,
-  via Cloudflare's Rate Limiting binding. Over: 429.
-- CORS: only `https://ihormuliar.github.io`. A request carrying any other
+All via Cloudflare's Rate Limiting binding (`wrangler.toml`); over: 429.
+
+- 120 requests per minute per IP, all requests.
+- 10 failed write authentications (401/403) per minute per IP. Failures never
+  count against an id, so junk with a wrong token cannot block her saves.
+- 40 authenticated PUTs per minute per id, counted only after the token
+  matched. The phone uploads once per 2 s debounce with one request in flight,
+  so at most 30 a minute, plus the rare pin before a big deletion.
+- CORS: only `https://quick.oakline.me` (the `APP_ORIGIN` constant at the top
+  of `src/index.js`). The app has its own origin because on a shared
+  `github.io` origin any other Pages project could read her phone copy. A
+  request carrying any other
   `Origin` gets 403 and no CORS headers. Requests with no `Origin` (opening
   `/look` in a tab, curl) are served without CORS headers. With `DEV = "1"`
   (only in `[env.dev]`) `http://localhost` and `http://localhost:<port>` are
@@ -54,25 +82,34 @@ Reads need only the id. Errors are short plain text.
 
 ```
 n/<id>/auth                                   SHA-256 of the write token, hex
+n/<id>/head                                   key of the head version
 n/<id>/v/<9999999999999 - serverMs>-<16 hex random>[-k]
 ```
 
 Version names are 13 digits, so they sort newest first; the random part makes
 them unique (`put` is also conditional on the name not existing). Every PUT
-creates a new object. Nothing is ever overwritten.
+creates a new version object; the only object ever replaced is the `head`
+pointer.
 
 ## Pruning (the only delete)
 
 Runs right after a successful PUT, for that id only:
 
-- keep the newest 100 versions (so always the newest, and the one just written);
-- keep the newest version of each UTC day, for days within the last 365 days;
-- keep every `-k` version from the last 365 days;
-- delete the rest of the versions.
+- keep every pinned (`-k`) version, forever;
+- keep the head and the version just written;
+- keep the newest 100 unpinned versions;
+- keep the newest unpinned version of each UTC day, for days within the last
+  365 days;
+- delete the rest of the unpinned versions.
 
 It is skipped entirely while any version is dated later than the server's now.
-It never touches `n/<id>/auth` or any name that does not match the version
-pattern exactly. A failed prune does not fail the PUT.
+It never touches `n/<id>/auth`, `n/<id>/head` or any name that does not match
+the version pattern exactly. A failed prune does not fail the PUT.
+
+A flood with a valid token (a buggy or stolen client) can push today's earlier
+versions out of the newest 100, at most 40 a minute. It cannot remove pins or
+the copies of earlier days: versions are dated by the server, so nothing new
+can become an earlier day's newest. The cost is that pins are never reclaimed.
 
 ## Choices where the design doc is open
 
@@ -86,8 +123,8 @@ pattern exactly. A failed prune does not fail the PUT.
   claimed (mirrors the client's wipe guard).
 - The token is checked before the body is read; the id is claimed only after
   the body has passed the envelope checks.
-- Two writes in the same millisecond order randomly; the phone has only one
-  request in flight, so this does not arise in practice.
+- Two writes in the same millisecond list in random order; the head pointer,
+  not the listing, decides which is the head.
 
 ## Test
 
@@ -115,7 +152,8 @@ app's CSP `connect-src`.
 ## What the server and Cloudflare can see
 
 - Per id: when versions were written, their size bucket (16 KiB, 32 KiB, …),
-  and which are `-k`, which reveals "a big deletion happened here".
+  which is the head, and which are `-k`, which reveals "a big deletion
+  happened here".
 - Per request: IP address and user agent (Cloudflare sees these for any site;
   this Worker does not store them, it only uses the IP as a rate-limit key).
 - The hash of the write token, and the id. Anyone holding the id can download

@@ -45,24 +45,30 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 
 **Objects:**
 - `n/<id>/auth` = SHA-256(writeToken).
+- `n/<id>/head` = the head's key, the only object ever replaced.
 - Versions: `n/<id>/v/<9999999999999−serverMs>-<random>[-k]` (newest first, unique).
 
 **Endpoints:**
-- `PUT /v1/n/:id` (`Bearer writeToken`, `Quick-Parent`, optional `Quick-Keep`) returns `{key, prevHead, conflict}`.
-- `GET /v1/n/:id[/v/:key]` returns the envelope or 404; `/list` returns keys, dates and sizes.
-- `/look` returns plain text with the newest version in base64. This is the evidence page.
+- `PUT /v1/n/:id` (`Bearer writeToken`, `Quick-Parent`) stores a version, makes it the head and returns `{key, prevHead, conflict}`.
+- `PUT` with `Quick-Keep: 1` stores a **pinned** version and returns `{key, pinned: true}`. It never becomes the head, never changes it, and is never pruned.
+- `GET /v1/n/:id[/v/:key]` returns the head (or that version) or 404; `/list` returns `{head, versions}` with keys, dates, sizes and pins.
+- `/look` returns plain text with the head in base64. This is the evidence page.
 
-**Auth:** the first PUT stores the token hash; later ones must match (401/403). Reads need only the id.
+**Head and conflicts:** the head pointer moves by conditional put on its etag, retried up to 8 times, so each write reports exactly the head it replaced as `prevHead`. `conflict` is `Quick-Parent ≠ prevHead`, including a lost race. A conflicting write is stored and becomes the head; the replaced head stays readable at `prevHead` for the client to keep.
 
-**Never overwrite**: every PUT is a new object. Before a blank or halving upload, the client re-uploads the previous text with `Quick-Keep` (stored as `-k`). This leaks one bit: "big deletion".
+**Auth:** the first PUT stores the token hash; later ones must match (401/403), compared with `timingSafeEqual` over 32-byte digests. Reads need only the id.
 
-**Server prune** runs only after a successful PUT. It keeps the newest 100, plus the newest per day and every `-k` for 365 days. It never deletes the newest or `auth`.
+**Never overwrite**: every PUT is a new object. Before a blank or halving upload, the client uploads the previous text with `Quick-Keep`, then the new text as a normal PUT. This leaks one bit: "big deletion".
+
+**Server prune** runs only after a successful PUT. It keeps every pin, the head, the newest 100 unpinned, and the newest unpinned per day for 365 days. It never deletes `auth` or `head`.
 
 **Envelope:** `0x01‖IV(12)‖AES-GCM ciphertext`, with AAD = id. The plaintext is JSON `{text, savedAt, device}`, padded with spaces to max(16 KiB, next power of two). Bodies over 8 MiB get 413.
 
-**Limits:** 30 PUT/min per id and 120 requests/min per IP, enforced by the Rate Limiting binding (429). CORS allows only `https://ihormuliar.github.io`. Logs off.
+**Limits** (Rate Limiting binding, 429): 120 requests/min per IP; 10 failed write auths/min per IP, never charged to the id; 40 authenticated PUT/min per id, above the client's ceiling of 30 (2 s debounce, one in flight). A flood with a valid token can only push out today's versions: pins and earlier days' copies stay.
 
-**Server sees:** id, times, size bucket, IP, user agent, deletion bit.
+**CORS** allows only `https://quick.oakline.me`, the app's own origin (on shared `github.io` any Pages project could read the phone copy). Logs off.
+
+**Server sees:** id, times, size bucket, which version is the head, IP, user agent, deletion bit.
 
 ## 4. Sync
 
@@ -109,7 +115,7 @@ writeToken = HKDF(master, "quick/v1/write") → 256 bits
 **Automated** (fake-indexeddb, Node WebCrypto, Miniflare; injected clock/fetch):
 - Local: read-only until load; failed open writes nothing; every copy kind; aborted copy keeps `current`; prune limits; wipe guard; opening writes nothing; typing never replaced; lock.
 - Crypto: test vector; tamper/AAD/wrong password fail; padding; Russian round-trip.
-- Worker: no overwrite, auth, prune, conflict flag, 413/429, CORS, `/look`.
+- Worker: no overwrite, auth (timing-safe), prune, pins never head or pruned, conflict flag under parallel PUTs, 413, each 429 limit, flood retention, CORS, `/look`.
 - Sync: debounce, hide flush, offline retry, every launch branch including rollback, 404 never creates, `Quick-Keep`, key loss.
 - A mutation run as in Note.
 
