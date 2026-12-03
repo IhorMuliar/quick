@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://quick-backup.REPLACE.workers.dev; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light only">
+<meta name="theme-color" content="#ffffff">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Quick">
+<title>Quick</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+
+<!-- The sheet. Read-only until the note has loaded. -->
+<div id="frame" class="frame" hidden>
+  <div id="sheet" class="sheet">
+    <div class="grow" id="grow"><textarea id="text" readonly aria-label="Заметка" autocapitalize="sentences" spellcheck="true"></textarea></div>
+    <div id="quiet" class="quiet" hidden></div>
+    <button id="quiet-action" class="quiet quiet-action" type="button" hidden></button>
+    <div id="below" class="below"></div>
+  </div>
+  <div class="gutter">
+    <button id="arrow-top" class="arrow" type="button" aria-label="В конец"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M5 8l6 6 6-6"/></svg></button>
+    <button id="arrow-bottom" class="arrow" type="button" aria-label="В начало"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><path d="M5 14l6-6 6 6"/></svg></button>
+  </div>
+</div>
+
+<!-- First launch: create the backup password. -->
+<form id="setup" class="form" hidden novalidate>
+  <h1>Чтобы записи<br>не потерялись</h1>
+  <p class="lead">Quick хранит копию ваших записей в интернете. Копия закрыта паролем — знать его будете только вы.</p>
+  <div class="group">
+    <label class="field"><span>Имя</span><input name="username" autocomplete="username" value="Quick" readonly></label>
+    <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="new-password" placeholder="iPhone предложит сам"></label>
+    <label class="field"><span>Ещё раз</span><input name="confirm" type="password" autocomplete="new-password"></label>
+  </div>
+  <p class="note">iPhone придумает надёжный пароль и сохранит его в приложении «Пароли». Запоминать ничего не нужно.</p>
+  <p class="err" hidden></p>
+  <button class="btn" type="submit">Готово</button>
+  <button class="link" type="button" data-go="restore">У меня уже есть копия</button>
+</form>
+
+<!-- New phone, or the stored key was lost: enter the existing password. -->
+<form id="restore" class="form" hidden novalidate>
+  <button class="back" type="button" data-go="back"><svg width="12" height="20" viewBox="0 0 12 20" aria-hidden="true"><path d="M10 2L2 10l8 8"/></svg>Назад</button>
+  <h1>Вернуть записи</h1>
+  <p class="lead">Введите пароль от копии. Он лежит в приложении «Пароли» — iPhone подставит его сам.</p>
+  <div class="group">
+    <label class="field"><span>Имя</span><input name="username" autocomplete="username" value="Quick" readonly></label>
+    <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="current-password"></label>
+  </div>
+  <p class="err" hidden></p>
+  <button class="btn" type="submit">Вернуть записи</button>
+</form>
+
+<!-- Safari tab, or the note could not be opened. -->
+<div id="message" class="message" hidden><p id="message-text"></p></div>
+
+</body>
+</html>

@@ -1,0 +1,56 @@
+/* Quick. Forced light, system font, system colours. Layout: design/ui-spec.md. */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; overflow: hidden; background: #fff; color: #000; color-scheme: light only;
+  font-family: -apple-system, system-ui, "Helvetica Neue", sans-serif; -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+
+/* ---- the sheet: a non-scrolling frame; only the sheet scrolls ---- */
+.frame { height: var(--vh, 100dvh); display: grid; grid-template-columns: 1fr 48px;
+  grid-template-rows: env(safe-area-inset-top) 1fr env(safe-area-inset-bottom);
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+.frame.kb-up { grid-template-rows: env(safe-area-inset-top) 1fr 0; }
+.sheet { grid-column: 1; grid-row: 2; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 8px 6px 0 20px; }
+/* The textarea grows with its text (the hidden copy sets the height), so the
+   status line can sit after the text, outside the note. */
+.grow { display: grid; }
+.grow::after, .grow textarea { grid-area: 1 / 1; font: 17px/24px -apple-system, system-ui, sans-serif;
+  white-space: pre-wrap; overflow-wrap: break-word; padding: 0; border: 0; min-height: 24px; }
+.grow::after { content: attr(data-value) " "; visibility: hidden; }
+.grow textarea { resize: none; overflow: hidden; outline: none; background: transparent; color: #000;
+  -webkit-appearance: none; appearance: none; border-radius: 0; }
+.below { height: calc(var(--vh, 100dvh) * 0.3); }
+.quiet { display: block; font-size: 13px; line-height: 18px; color: #8E8E93; margin-top: 18px; text-align: left; }
+.quiet-action { color: #007AFF; }
+.gutter { grid-column: 2; grid-row: 2; display: flex; flex-direction: column; justify-content: space-between;
+  align-items: flex-start; padding: 2px 0; }
+.arrow { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; }
+.arrow svg path { fill: none; stroke: #8E8E93; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---- setup and restore ---- */
+.form { position: relative; height: 100%; overflow-y: auto; max-width: 520px; margin: 0 auto;
+  padding: calc(env(safe-area-inset-top) + 44px) 20px 40px; }
+.form h1 { font-size: 28px; line-height: 34px; font-weight: 700; letter-spacing: -.01em; }
+.lead { font-size: 17px; line-height: 24px; color: #3C3C43; margin-top: 12px; }
+.group { margin-top: 26px; background: #F2F2F7; border-radius: 12px; overflow: hidden; }
+.field { height: 50px; display: flex; align-items: center; padding: 0 16px; font-size: 17px; }
+.field + .field { border-top: .5px solid #C6C6C8; margin-left: 16px; padding-left: 0; }
+.field span { width: 84px; flex: none; }
+.field input { flex: 1; min-width: 0; font: inherit; border: 0; outline: none; background: transparent; color: #000; }
+.field input[readonly] { color: #8E8E93; }
+.field input::placeholder { color: #C4C4C7; }
+.note { font-size: 13px; line-height: 18px; color: #6E6E73; margin: 8px 16px 0; }
+.err { font-size: 15px; line-height: 20px; color: #D70015; margin: 10px 16px 0; }
+.btn { display: flex; width: 100%; margin-top: 26px; height: 52px; border-radius: 26px; background: #007AFF; color: #fff;
+  font-size: 17px; font-weight: 600; align-items: center; justify-content: center; }
+.btn:disabled { background: #7FB8FF; }
+.link { display: block; width: 100%; margin-top: 18px; text-align: center; color: #007AFF; font-size: 17px; }
+.back { position: absolute; top: calc(env(safe-area-inset-top) + 8px); left: 12px; color: #007AFF; font-size: 17px;
+  display: flex; align-items: center; gap: 4px; height: 44px; }
+.back svg path { fill: none; stroke: #007AFF; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ---- one line in the middle: Safari tab, or the note could not be opened ---- */
+.message { height: 100%; display: flex; align-items: center; justify-content: center; padding: 0 32px;
+  text-align: center; font-size: 20px; line-height: 28px; font-weight: 600; }

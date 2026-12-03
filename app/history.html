@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://quick-backup.REPLACE.workers.dev; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light only">
+<title>Quick · версии</title>
+<link rel="stylesheet" href="page.css">
+<script type="module" src="history.js"></script>
+</head>
+<body>
+
+<div id="lists">
+  <a class="back" href="./"><svg width="12" height="20" viewBox="0 0 12 20" aria-hidden="true"><path d="M10 2L2 10l8 8"/></svg>Заметка</a>
+  <h1>Прежние версии</h1>
+  <p class="grey">Нажмите на версию, чтобы посмотреть её. Вернуть можно любую — то, что сейчас в заметке, тоже сохранится.</p>
+
+  <section id="status">
+    <h2>Копия</h2>
+    <p id="status-copy" class="grey"></p>
+    <p id="status-persist" class="grey" hidden></p>
+    <p id="status-look" hidden><a id="look">Посмотреть копию</a></p>
+  </section>
+
+  <section id="local" hidden>
+    <h2>На этом телефоне</h2>
+    <div id="local-list" class="list"></div>
+  </section>
+
+  <section id="remote">
+    <h2>В копии в интернете</h2>
+    <form id="unlock" hidden novalidate>
+      <p class="grey">Чтобы увидеть версии из копии, введите пароль от неё. iPhone подставит его сам.</p>
+      <div class="group">
+        <label class="field"><span>Имя</span><input name="username" autocomplete="username" value="Quick" readonly></label>
+        <label class="field"><span>Пароль</span><input name="password" type="password" autocomplete="current-password"></label>
+      </div>
+      <p class="err" hidden></p>
+      <button class="btn" type="submit">Показать версии</button>
+    </form>
+    <p id="remote-note" class="grey" hidden></p>
+    <div id="remote-list" class="list" hidden></div>
+  </section>
+</div>
+
+<div id="preview" hidden>
+  <button class="back" id="preview-back" type="button"><svg width="12" height="20" viewBox="0 0 12 20" aria-hidden="true"><path d="M10 2L2 10l8 8"/></svg>Все версии</button>
+  <h1 id="preview-title"></h1>
+  <p id="preview-kind" class="grey"></p>
+  <textarea id="preview-text" class="preview" readonly aria-label="Текст версии"></textarea>
+  <p class="err" id="preview-err" hidden></p>
+  <p id="preview-done" hidden></p>
+  <button class="btn" id="restore" type="button">Вернуть эту версию</button>
+</div>
+
+</body>
+</html>
