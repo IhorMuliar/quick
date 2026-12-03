@@ -1,0 +1,12 @@
+{
+  "name": "quick-app-tests",
+  "private": true,
+  "type": "module",
+  "description": "Dev-only: runs the tests. Nothing here is loaded by the app.",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  },
+  "devDependencies": {
+    "fake-indexeddb": "^6.0.0"
+  }
+}

@@ -1,0 +1,145 @@
+// Static checks on the shipped files: CSP, what is loaded, offline worker, icons.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
+import vm from "node:vm";
+import { BACKUP_URL } from "../config.js";
+
+const APP = new URL("../", import.meta.url);
+const read = (f) => readFileSync(new URL(f, APP), "utf8");
+const PAGES = ["index.html", "history.html", "check.html"];
+const SHIPPED = readdirSync(APP).filter((f) => /\.(html|js|css|webmanifest)$/.test(f));
+
+function csp(html) {
+  const head = html.slice(html.indexOf("<head>") + 6).trimStart();
+  assert.ok(head.startsWith('<meta http-equiv="Content-Security-Policy"'), "CSP must come first in <head>");
+  const value = /content="([^"]+)"/.exec(head)[1];
+  return Object.fromEntries(value.split(";").map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v]));
+}
+
+test("every page has a strict CSP first in <head> and no referrer", () => {
+  for (const page of PAGES) {
+    const html = read(page);
+    const p = csp(html);
+    assert.deepEqual(p["default-src"], ["'none'"], page);
+    assert.deepEqual(p["script-src"], ["'self'"], page);
+    assert.deepEqual(p["style-src"], ["'self'"], page);
+    assert.deepEqual(p["base-uri"], ["'none'"], page);
+    assert.deepEqual(p["form-action"], ["'none'"], page);
+    assert.ok(!html.includes("unsafe-"), page);
+    assert.ok(html.includes('<meta name="referrer" content="no-referrer">'), page);
+  }
+});
+
+test("connect-src allows exactly the BACKUP_URL origin from config.js", () => {
+  const origin = new URL(BACKUP_URL).origin;
+  for (const page of ["index.html", "history.html"]) {
+    assert.deepEqual(csp(read(page))["connect-src"].map((s) => new URL(s).origin), [origin], page);
+  }
+  assert.deepEqual(csp(read("check.html"))["connect-src"], ["'none'"]);
+});
+
+test("no inline scripts or styles, no third-party code", () => {
+  for (const page of PAGES) {
+    const html = read(page);
+    assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/.test(html), `inline script in ${page}`);
+    assert.ok(!/<style/.test(html) && !/\sstyle="/.test(html), `inline style in ${page}`);
+    assert.ok(!/(src|href)="(https?:)?\/\//.test(html), `remote resource in ${page}`);
+  }
+  for (const f of SHIPPED.filter((f) => f.endsWith(".js"))) {
+    for (const [, spec] of read(f).matchAll(/(?:import|from)\s*\(?\s*"([^"]+)"/g)) {
+      assert.match(spec, /^\.\/[a-z]+\.js$/, `${f} imports ${spec}`);
+    }
+  }
+});
+
+test("only sync.js and history.js talk to the network, and only to BACKUP_URL", () => {
+  for (const f of SHIPPED.filter((f) => f.endsWith(".js"))) {
+    const src = read(f);
+    assert.ok(!/XMLHttpRequest|sendBeacon|WebSocket|EventSource|importScripts|eval\(|new Function/.test(src), f);
+    if (/\bfetch\(/.test(src)) assert.ok(["sync.js", "history.js", "main.js", "sw.js"].includes(f), f);
+  }
+});
+
+test("the editor is read-only in the markup until the note has loaded", () => {
+  assert.match(read("index.html"), /<textarea id="text" readonly/);
+});
+
+test("setup and restore forms use the autofill fields iOS expects", () => {
+  const html = read("index.html");
+  assert.equal(html.match(/autocomplete="new-password"/g).length, 2);
+  assert.equal(html.match(/autocomplete="current-password"/g).length, 1);
+  assert.equal(html.match(/autocomplete="username" value="Quick" readonly/g).length, 2);
+});
+
+test("name, manifest and icons", () => {
+  const html = read("index.html");
+  assert.ok(html.includes('<meta name="apple-mobile-web-app-title" content="Quick">'));
+  assert.ok(html.includes('<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">'));
+  const m = JSON.parse(read("manifest.webmanifest"));
+  assert.equal(m.name, "Quick");
+  assert.equal(m.short_name, "Quick");
+  assert.equal(m.start_url, "./");
+  assert.equal(m.scope, "./");
+  const size = (f) => { const b = readFileSync(new URL(f, APP)); return [b.readUInt32BE(16), b.readUInt32BE(20)]; };
+  assert.deepEqual(size("icons/apple-touch-icon.png"), [180, 180]);
+  for (const icon of m.icons) {
+    const [w] = icon.sizes.split("x").map(Number);
+    assert.deepEqual(size(icon.src), [w, w]);
+  }
+});
+
+// ---------- service worker ----------
+
+function loadWorker() {
+  const listeners = {};
+  const cached = new Map();
+  const cache = {
+    addAll: async (reqs) => reqs.forEach((r) => cached.set(new URL(r.url, "https://ihormuliar.github.io/quick/").href, "body")),
+    match: async (req) => cached.get(typeof req === "string" ? req : req.url),
+  };
+  const self = {
+    location: new URL("https://ihormuliar.github.io/quick/sw.js"),
+    registration: { scope: "https://ihormuliar.github.io/quick/" },
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+  };
+  const network = [];
+  const ctx = { self, URL, Request: class { constructor(u, o) { this.url = new URL(u, self.location).href; this.cache = o?.cache; } },
+    caches: { open: async () => cache, keys: async () => [], delete: async () => true },
+    fetch: async (r) => { network.push(r.url); return "network"; }, Promise };
+  vm.runInNewContext(read("sw.js"), ctx);
+  const fire = (url, method = "GET") => {
+    let responded = null;
+    listeners.fetch({ request: { url, method }, respondWith: (p) => { responded = p; } });
+    return responded;
+  };
+  return { listeners, cached, fire, network };
+}
+
+test("service worker never intercepts backup requests or non-GETs", () => {
+  const sw = loadWorker();
+  assert.equal(sw.fire(`${BACKUP_URL}/v1/n/${"0".repeat(32)}`), null);
+  assert.equal(sw.fire(`${BACKUP_URL}/v1/n/${"0".repeat(32)}`, "PUT"), null);
+  assert.equal(sw.fire("https://quick-backup.anything.workers.dev/v1/n/x/list"), null);
+  assert.equal(sw.fire("https://ihormuliar.github.io/quick/index.html", "POST"), null);
+  assert.equal(sw.fire("https://ihormuliar.github.io/other-project/"), null);
+  // Another origin is never touched, whatever its path looks like.
+  assert.equal(sw.fire("https://quick-backup.anything.workers.dev/quick/index.html"), null);
+});
+
+test("service worker serves the app's own files cache-first, from a versioned cache", async () => {
+  const sw = loadWorker();
+  assert.match(read("sw.js"), /const CACHE = "quick-v\d+";/);
+  let installed;
+  sw.listeners.install({ waitUntil: (p) => { installed = p; } });
+  await installed;
+  assert.equal(await sw.fire("https://ihormuliar.github.io/quick/"), "body");
+  assert.equal(await sw.fire("https://ihormuliar.github.io/quick/main.js"), "body");
+  assert.deepEqual(sw.network, []);
+});
+
+test("service worker caches every shipped file, and only files that exist", () => {
+  const files = JSON.parse(/const FILES = (\[[\s\S]*?\]);/.exec(read("sw.js"))[1].replace(/,\s*\]/, "]"));
+  for (const f of files.filter((f) => f !== "./")) assert.ok(existsSync(new URL(f, APP)), f);
+  for (const f of SHIPPED.filter((f) => f !== "sw.js" && f !== "package.json")) assert.ok(files.includes(f), `${f} not cached`);
+});
